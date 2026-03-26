@@ -20,6 +20,9 @@ Traffic to bypassed sites goes through your regular ISP connection while everyth
 
 ### Windows — GUI Wizard
 
+Double-click `installer-windows.vbs` to launch the setup wizard (no terminal window).
+
+Or from a terminal:
 ```
 python installer-windows.py
 ```

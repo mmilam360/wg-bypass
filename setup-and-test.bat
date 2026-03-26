@@ -12,7 +12,7 @@ set "COMPANION_DIR=%SCRIPT_DIR%companion\"
 REM Step 1: Run installer
 echo Step 1: Running installer...
 echo.
-call "%COMPANION_DIR%install-windows.bat"
+start "" pythonw.exe "%SCRIPT_DIR%installer-windows.py"
 echo.
 
 REM Step 2: Run companion test

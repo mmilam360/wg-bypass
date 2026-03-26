@@ -92,14 +92,52 @@ def find_wireguard_exe():
 
 
 def list_tunnels(wg_exe):
-    """List WireGuard tunnel names from the system."""
+    """List WireGuard tunnel names using multiple methods."""
     tunnels = []
 
-    # Try WireGuard CLI to list installed tunnels (works with .dpapi files)
-    if wg_exe:
+    # Method 1: PowerShell - scan for WireGuardTunnel$ Windows services
+    try:
+        result = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-Command',
+             'Get-Service -Name "WireGuardTunnel*" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name'],
+            capture_output=True, text=True, timeout=10
+        )
+        if result.returncode == 0:
+            for line in result.stdout.strip().splitlines():
+                name = line.strip()
+                if name.lower().startswith("wireguardtunnel$"):
+                    tunnel_name = name[len("WireGuardTunnel$"):]
+                    if tunnel_name and tunnel_name not in tunnels:
+                        tunnels.append(tunnel_name)
+    except Exception:
+        pass
+
+    # Method 2: wmic service list (fallback)
+    if not tunnels:
         try:
             result = subprocess.run(
-                [wg_exe, "/installedtunnels"],
+                ['wmic', 'service', 'where', 'name like "WireGuardTunnel%"', 'get', 'name', '/format:csv'],
+                capture_output=True, text=True, timeout=10
+            )
+            if result.returncode == 0:
+                for line in result.stdout.strip().splitlines():
+                    line = line.strip()
+                    if 'WireGuardTunnel' in line:
+                        parts = line.split(',')
+                        for part in parts:
+                            part = part.strip()
+                            if part.lower().startswith('wireguardtunnel$'):
+                                name = part[len('WireGuardTunnel$'):]
+                                if name and name not in tunnels:
+                                    tunnels.append(name)
+        except Exception:
+            pass
+
+    # Method 3: WireGuard CLI /installedtunnels (may work on some versions)
+    if not tunnels and wg_exe:
+        try:
+            result = subprocess.run(
+                [wg_exe, '/installedtunnels'],
                 capture_output=True, text=True, timeout=5
             )
             if result.returncode == 0:
@@ -110,28 +148,25 @@ def list_tunnels(wg_exe):
         except Exception:
             pass
 
-    # Fallback: scan for .conf.dpapi files and extract names
+    # Method 4: Scan .conf.dpapi files in WireGuard data directory
     if not tunnels:
-        if WG_TUNNEL_DIR.is_dir():
-            for f in WG_TUNNEL_DIR.glob("*.conf.dpapi"):
-                tunnels.append(f.stem.replace(".conf", ""))
+        scan_dirs = [
+            Path(os.environ.get('LOCALAPPDATA', '')) / 'WireGuard' / 'Configurations',
+            Path(os.environ.get('ProgramData', r'C:\ProgramData')) / 'WireGuard' / 'Configurations',
+            Path(r'C:\Program Files\WireGuard\Data\Configurations'),
+        ]
+        for d in scan_dirs:
+            if d.is_dir():
+                for f in d.glob('*.conf.dpapi'):
+                    name = f.name.replace('.conf.dpapi', '')
+                    if name and name not in tunnels:
+                        tunnels.append(name)
+                for f in d.glob('*.conf'):
+                    name = f.stem
+                    if name and name not in tunnels:
+                        tunnels.append(name)
 
-        wg_data = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "WireGuard" / "Configurations"
-        if wg_data.is_dir():
-            for f in wg_data.glob("*.conf.dpapi"):
-                name = f.stem.replace(".conf", "")
-                if name not in tunnels:
-                    tunnels.append(name)
-
-    # Check for plain .conf files (rarely used on Windows)
-    wg_etc = Path(r"C:\WireGuard")
-    if wg_etc.is_dir():
-        for f in wg_etc.glob("*.conf"):
-            name = f.stem
-            if name not in tunnels:
-                tunnels.append(name)
-
-    return sorted(tunnels) if tunnels else ["wg0"]
+    return sorted(tunnels) if tunnels else []
 
 
 def find_tunnel_config(tunnel_name, wg_exe):
@@ -437,6 +472,15 @@ class WizardApp:
         if not self.tunnel_name.get() and self.tunnel_list:
             self.tunnel_name.set(self.tunnel_list[0])
 
+        # Show warning if no tunnels detected
+        if not self.tunnel_list:
+            warn = tk.Label(
+                self.container,
+                text="No tunnels detected. Make sure WireGuard is running\nwith at least one active tunnel.",
+                font=FONT_BODY, fg=WARN, bg=BG, justify="left", anchor="w",
+            )
+            warn.pack(anchor="w", pady=(0, 8))
+
         self._make_label(self.container, "Tunnel", font=FONT_SMALL, fg=TEXT_DIM).pack(anchor="w", pady=(0, 4))
 
         # Style the combobox
@@ -451,7 +495,7 @@ class WizardApp:
 
         combo = ttk.Combobox(
             self.container, textvariable=self.tunnel_name,
-            values=self.tunnel_list, state="readonly",
+            values=self.tunnel_list, state="normal",
             style="Dark.TCombobox", font=FONT_MONO,
         )
         combo.pack(fill="x", ipady=4, pady=(0, 12))
@@ -499,8 +543,12 @@ class WizardApp:
         path = self.exported_conf.get()
         if path and validate_wireguard_conf(path):
             self.btn_next.configure(state="normal")
+            if hasattr(self, 'continue_btn'):
+                self.continue_btn.configure(state="normal", bg=ACCENT)
         else:
             self.btn_next.configure(state="disabled")
+            if hasattr(self, 'continue_btn'):
+                self.continue_btn.configure(state="disabled", bg=BORDER)
 
     def screen_export_config(self):
         # If we already have a valid plain config, auto-advance
@@ -578,21 +626,41 @@ class WizardApp:
             if not path:
                 self.export_status.configure(text="", fg=TEXT_DIM)
                 self.btn_next.configure(state="disabled")
+                if hasattr(self, 'continue_btn'):
+                    self.continue_btn.configure(state="disabled", bg=BORDER)
                 return
             if not os.path.isfile(path):
                 self.export_status.configure(text="File not found.", fg=ERROR)
                 self.btn_next.configure(state="disabled")
+                if hasattr(self, 'continue_btn'):
+                    self.continue_btn.configure(state="disabled", bg=BORDER)
                 return
             if validate_wireguard_conf(path):
-                self.export_status.configure(text="Valid WireGuard config.", fg=SUCCESS)
+                self.export_status.configure(text="\u2713 Valid WireGuard config \u2014 ready to continue!", fg=SUCCESS)
                 self.config_path.set(path)
                 self.btn_next.configure(state="normal")
+                if hasattr(self, 'continue_btn'):
+                    self.continue_btn.configure(state="normal", bg=ACCENT)
             else:
                 self.export_status.configure(text="Not a valid config (missing [Interface] or [Peer]).", fg=ERROR)
                 self.btn_next.configure(state="disabled")
 
         browse_btn = self._make_button(browse_frame, "Browse", browse_exported, style="primary", width=8)
         browse_btn.pack(side="right", padx=(8, 0))
+
+        # Add a prominent Continue button inside the screen
+        self.continue_btn = tk.Button(
+            self.container,
+            text="Continue \u2192",
+            command=self.go_next,
+            bg=BORDER, fg=BG,
+            font=FONT_BODY_BOLD,
+            relief="flat", cursor="hand2",
+            padx=20, pady=8,
+            state="disabled",
+            highlightthickness=0,
+        )
+        self.continue_btn.pack(pady=(12, 0))
 
         # Re-validate when text changes
         self.exported_conf.trace_add("write", check_exported)
