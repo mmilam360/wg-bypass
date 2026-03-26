@@ -793,7 +793,7 @@ class WizardApp:
             self._finish_install(False)
             return
 
-        # Step 1: Install dependencies
+        # Step 1: Install dependencies (non-fatal — dnspython is optional)
         self._step_active(1)
         try:
             result = subprocess.run(
@@ -803,15 +803,9 @@ class WizardApp:
             if result.returncode == 0:
                 self._step_ok(1, "dnspython installed")
             else:
-                self._step_fail(1, f"pip failed: {result.stderr[:80]}")
-                success = False
-        except Exception as e:
-            self._step_fail(1, str(e)[:80])
-            success = False
-
-        if not success:
-            self._finish_install(False)
-            return
+                self._step_ok(1, "Skipped (DNS fallback will be used)")
+        except Exception:
+            self._step_ok(1, "Skipped (DNS fallback will be used)")
 
         # Step 2: Write config
         self._step_active(2)
