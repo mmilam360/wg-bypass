@@ -1,4 +1,4 @@
-/* WG Bypass - Background Script */
+/* WG Bypass v2 — Background Script */
 
 (function () {
   "use strict";
@@ -54,7 +54,6 @@
             pendingResolve = null;
             pendingReject = null;
             reject(new Error("Companion response timed out after 10 seconds"));
-            // Disconnect stale port
             if (port) {
               try { port.disconnect(); } catch (e) { /* ignore */ }
               port = null;
@@ -89,12 +88,14 @@
     if (message.action === "applyBypass") {
       return handleApplyBypass(message.domains);
     }
+    if (message.action === "ping") {
+      return handlePing();
+    }
     return Promise.resolve({ error: "Unknown action" });
   });
 
   async function handleApplyBypass(domains) {
     try {
-      // Get settings
       const result = await browser.storage.local.get("settings");
       const settings = result.settings || {};
 
@@ -109,6 +110,15 @@
       return response;
     } catch (e) {
       return { success: false, error: e.message };
+    }
+  }
+
+  async function handlePing() {
+    try {
+      const response = await sendToCompanion({ action: "ping" });
+      return response;
+    } catch (e) {
+      return { success: false, pong: false, error: e.message };
     }
   }
 })();

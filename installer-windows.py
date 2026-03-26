@@ -1,0 +1,736 @@
+#!/usr/bin/env python3
+"""
+WG Bypass Setup Wizard — Windows GUI Installer
+Tkinter-based wizard that auto-detects WireGuard, configures the companion,
+registers native messaging, and sets up scheduled refresh.
+"""
+
+import ctypes
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import winreg
+from pathlib import Path
+
+# Require Windows
+if platform.system() != "Windows":
+    print("This installer is for Windows only. Use installer-linux.sh on Linux.")
+    sys.exit(1)
+
+import tkinter as tk
+from tkinter import filedialog, ttk
+
+# --- Constants ---
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+COMPANION_DIR = SCRIPT_DIR / "companion"
+COMPANION_SCRIPT = COMPANION_DIR / "wg_bypass_companion.py"
+CONFIG_FILE = COMPANION_DIR / "config.json"
+EXTENSION_DIR = SCRIPT_DIR / "extension"
+
+WG_REGISTRY_KEY = r"SOFTWARE\WireGuard"
+WG_DEFAULT_PATH = r"C:\Program Files\WireGuard\wireguard.exe"
+WG_TUNNEL_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "WireGuard" / "Configurations"
+
+NATIVE_HOST_NAME = "wg_bypass"
+NATIVE_HOST_REGISTRY = r"SOFTWARE\Mozilla\NativeMessagingHosts\wg_bypass"
+EXTENSION_ID = "wg-bypass@example.com"
+
+# --- Colors ---
+
+BG = "#0c0c18"
+BG_PANEL = "#141428"
+BG_INPUT = "#1c1c36"
+BORDER = "#2a2a50"
+ACCENT = "#00d4aa"
+ACCENT_HOVER = "#00eabb"
+TEXT = "#d4d4e8"
+TEXT_DIM = "#7a7a9e"
+TEXT_BRIGHT = "#ececf8"
+ERROR = "#e8425a"
+SUCCESS = "#00d4aa"
+WARN = "#e0a030"
+
+FONT_FAMILY = "Segoe UI"
+FONT_BODY = (FONT_FAMILY, 11)
+FONT_BODY_BOLD = (FONT_FAMILY, 11, "bold")
+FONT_HEADING = (FONT_FAMILY, 18, "bold")
+FONT_SUBHEADING = (FONT_FAMILY, 13)
+FONT_SMALL = (FONT_FAMILY, 10)
+FONT_MONO = ("Consolas", 10)
+
+
+# --- Detection Helpers ---
+
+def find_wireguard_exe():
+    """Find wireguard.exe via registry or default path."""
+    # Check registry
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, WG_REGISTRY_KEY) as key:
+            install_dir, _ = winreg.QueryValueEx(key, "InstallDir")
+            candidate = Path(install_dir) / "wireguard.exe"
+            if candidate.is_file():
+                return str(candidate)
+    except (FileNotFoundError, OSError):
+        pass
+
+    # Check default
+    if Path(WG_DEFAULT_PATH).is_file():
+        return WG_DEFAULT_PATH
+
+    # Check PATH
+    which = shutil.which("wireguard")
+    if which:
+        return which
+
+    return None
+
+
+def list_tunnels(wg_exe):
+    """List WireGuard tunnel names from the system."""
+    tunnels = []
+
+    # Try to list via config files in LocalAppData
+    if WG_TUNNEL_DIR.is_dir():
+        for f in WG_TUNNEL_DIR.glob("*.conf.dpapi"):
+            tunnels.append(f.stem.replace(".conf", ""))
+
+    # Also check Program Files WireGuard Data
+    wg_data = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "WireGuard" / "Configurations"
+    if wg_data.is_dir():
+        for f in wg_data.glob("*.conf.dpapi"):
+            name = f.stem.replace(".conf", "")
+            if name not in tunnels:
+                tunnels.append(name)
+
+    # Try CLI approach
+    if wg_exe:
+        try:
+            result = subprocess.run(
+                [wg_exe, "/dumpinterfaces"],
+                capture_output=True, text=True, timeout=5
+            )
+            if result.returncode == 0:
+                for line in result.stdout.strip().splitlines():
+                    name = line.strip()
+                    if name and name not in tunnels:
+                        tunnels.append(name)
+        except Exception:
+            pass
+
+    # Check /etc/wireguard equivalent on Windows (rarely used)
+    wg_etc = Path(r"C:\WireGuard")
+    if wg_etc.is_dir():
+        for f in wg_etc.glob("*.conf"):
+            name = f.stem
+            if name not in tunnels:
+                tunnels.append(name)
+
+    return sorted(tunnels) if tunnels else ["wg0"]
+
+
+def find_tunnel_config(tunnel_name, wg_exe):
+    """Find the .conf path for a given tunnel."""
+    search_dirs = [
+        WG_TUNNEL_DIR,
+        Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "WireGuard" / "Configurations",
+        Path(r"C:\WireGuard"),
+    ]
+    for d in search_dirs:
+        candidate = d / f"{tunnel_name}.conf"
+        if candidate.is_file():
+            return str(candidate)
+        dpapi = d / f"{tunnel_name}.conf.dpapi"
+        if dpapi.is_file():
+            return str(dpapi)
+
+    return ""
+
+
+def check_python():
+    """Check if Python meets requirements."""
+    v = sys.version_info
+    return v.major == 3 and v.minor >= 8
+
+
+def is_admin():
+    """Check if running as administrator."""
+    try:
+        return ctypes.windll.shell32.IsUserAnAdmin() != 0
+    except Exception:
+        return False
+
+
+# --- Wizard App ---
+
+class WizardApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("WG Bypass Setup")
+        self.root.configure(bg=BG)
+        self.root.resizable(False, False)
+
+        # Center on screen
+        w, h = 520, 480
+        x = (self.root.winfo_screenwidth() - w) // 2
+        y = (self.root.winfo_screenheight() - h) // 2
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+        # State
+        self.wg_exe = tk.StringVar()
+        self.tunnel_name = tk.StringVar()
+        self.tunnel_list = []
+        self.config_path = tk.StringVar()
+        self.current_screen = 0
+        self.install_steps = []
+
+        # Container
+        self.container = tk.Frame(root, bg=BG)
+        self.container.pack(fill="both", expand=True, padx=28, pady=20)
+
+        # Navigation bar at bottom
+        self.nav = tk.Frame(root, bg=BG)
+        self.nav.pack(fill="x", padx=28, pady=(0, 20))
+
+        self.btn_back = self._make_button(self.nav, "Back", self.go_back, style="secondary")
+        self.btn_back.pack(side="left")
+
+        self.btn_next = self._make_button(self.nav, "Next", self.go_next, style="primary")
+        self.btn_next.pack(side="right")
+
+        # Progress dots
+        self.dots_frame = tk.Frame(self.nav, bg=BG)
+        self.dots_frame.pack(side="left", padx=(60, 0))
+
+        self.screens = [
+            self.screen_welcome,
+            self.screen_detect,
+            self.screen_tunnel,
+            self.screen_install,
+            self.screen_done,
+        ]
+
+        self.show_screen(0)
+
+    # --- Widget Helpers ---
+
+    def _clear(self):
+        for w in self.container.winfo_children():
+            w.destroy()
+
+    def _make_button(self, parent, text, command, style="primary", width=12):
+        if style == "primary":
+            bg, fg, hover_bg = ACCENT, BG, ACCENT_HOVER
+        else:
+            bg, fg, hover_bg = BG_PANEL, TEXT_DIM, BG_INPUT
+
+        btn = tk.Button(
+            parent, text=text, command=command,
+            bg=bg, fg=fg, activebackground=hover_bg, activeforeground=fg,
+            font=FONT_BODY_BOLD, relief="flat", cursor="hand2",
+            padx=16, pady=6, width=width, bd=0,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        btn.bind("<Enter>", lambda e: btn.configure(bg=hover_bg))
+        btn.bind("<Leave>", lambda e: btn.configure(bg=bg))
+        return btn
+
+    def _make_label(self, parent, text, font=FONT_BODY, fg=TEXT, **kw):
+        return tk.Label(parent, text=text, font=font, fg=fg, bg=BG, anchor="w", **kw)
+
+    def _make_entry(self, parent, textvariable, placeholder=""):
+        entry = tk.Entry(
+            parent, textvariable=textvariable,
+            bg=BG_INPUT, fg=TEXT_BRIGHT, insertbackground=ACCENT,
+            font=FONT_MONO, relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=BORDER,
+            highlightcolor=ACCENT,
+        )
+        return entry
+
+    def _update_dots(self):
+        for w in self.dots_frame.winfo_children():
+            w.destroy()
+        for i in range(len(self.screens)):
+            color = ACCENT if i == self.current_screen else BORDER
+            dot = tk.Canvas(self.dots_frame, width=10, height=10, bg=BG, highlightthickness=0)
+            dot.create_oval(1, 1, 9, 9, fill=color, outline="")
+            dot.pack(side="left", padx=3)
+
+    # --- Navigation ---
+
+    def show_screen(self, idx):
+        self.current_screen = idx
+        self._clear()
+        self._update_dots()
+
+        self.screens[idx]()
+
+        # Button visibility
+        self.btn_back.pack_forget()
+        self.btn_next.pack_forget()
+
+        if idx > 0 and idx < 4:
+            self.btn_back.pack(side="left")
+        if idx < 3:
+            self.btn_next.pack(side="right")
+        if idx == 3:
+            # Install screen — show Install button
+            self.btn_next.configure(text="Install", command=self.run_install)
+            self.btn_next.pack(side="right")
+        if idx == 4:
+            self.btn_next.configure(text="Finish", command=self.root.destroy)
+            self.btn_next.pack(side="right")
+
+    def go_next(self):
+        if self.current_screen < len(self.screens) - 1:
+            self.show_screen(self.current_screen + 1)
+
+    def go_back(self):
+        if self.current_screen > 0:
+            self.show_screen(self.current_screen - 1)
+
+    # --- Screen 1: Welcome ---
+
+    def screen_welcome(self):
+        spacer = tk.Frame(self.container, bg=BG, height=30)
+        spacer.pack()
+
+        # Shield icon via text
+        icon_label = tk.Label(
+            self.container, text="\u25C6", font=(FONT_FAMILY, 40),
+            fg=ACCENT, bg=BG,
+        )
+        icon_label.pack(pady=(10, 4))
+
+        title = tk.Label(
+            self.container, text="WG Bypass", font=(FONT_FAMILY, 24, "bold"),
+            fg=TEXT_BRIGHT, bg=BG,
+        )
+        title.pack()
+
+        subtitle = tk.Label(
+            self.container, text="Setup Wizard", font=FONT_SUBHEADING,
+            fg=TEXT_DIM, bg=BG,
+        )
+        subtitle.pack(pady=(2, 20))
+
+        desc = tk.Label(
+            self.container,
+            text="This wizard will configure the WG Bypass companion\n"
+                 "script, register it with Firefox, and set up\n"
+                 "automatic IP refresh for your WireGuard tunnel.",
+            font=FONT_BODY, fg=TEXT, bg=BG, justify="center",
+        )
+        desc.pack(pady=(0, 20))
+
+        if not is_admin():
+            warn = tk.Label(
+                self.container,
+                text="Tip: Run as Administrator for full WireGuard access.",
+                font=FONT_SMALL, fg=WARN, bg=BG,
+            )
+            warn.pack(pady=(10, 0))
+
+    # --- Screen 2: Detect WireGuard ---
+
+    def screen_detect(self):
+        self._make_label(self.container, "Detect WireGuard", font=FONT_HEADING, fg=TEXT_BRIGHT).pack(anchor="w", pady=(0, 4))
+        self._make_label(self.container, "Locating your WireGuard installation.", font=FONT_SMALL, fg=TEXT_DIM).pack(anchor="w", pady=(0, 16))
+
+        # Status frame
+        status_frame = tk.Frame(self.container, bg=BG_PANEL, highlightthickness=1, highlightbackground=BORDER)
+        status_frame.pack(fill="x", pady=(0, 12))
+
+        detected = find_wireguard_exe()
+        if detected:
+            self.wg_exe.set(detected)
+            indicator = tk.Label(status_frame, text="Found", font=FONT_BODY_BOLD, fg=SUCCESS, bg=BG_PANEL)
+            indicator.pack(anchor="w", padx=16, pady=(12, 2))
+            path_label = tk.Label(status_frame, text=detected, font=FONT_MONO, fg=TEXT, bg=BG_PANEL)
+            path_label.pack(anchor="w", padx=16, pady=(0, 12))
+        else:
+            indicator = tk.Label(status_frame, text="Not detected", font=FONT_BODY_BOLD, fg=ERROR, bg=BG_PANEL)
+            indicator.pack(anchor="w", padx=16, pady=(12, 2))
+            hint = tk.Label(
+                status_frame,
+                text="WireGuard doesn't appear to be installed.\nInstall it from wireguard.com, then re-run this wizard.",
+                font=FONT_SMALL, fg=TEXT_DIM, bg=BG_PANEL, justify="left",
+            )
+            hint.pack(anchor="w", padx=16, pady=(0, 12))
+
+        # Manual browse
+        self._make_label(self.container, "Or specify manually:", font=FONT_SMALL, fg=TEXT_DIM).pack(anchor="w", pady=(8, 4))
+
+        browse_frame = tk.Frame(self.container, bg=BG)
+        browse_frame.pack(fill="x")
+
+        entry = self._make_entry(browse_frame, self.wg_exe)
+        entry.pack(side="left", fill="x", expand=True, ipady=6)
+
+        def browse():
+            path = filedialog.askopenfilename(
+                title="Locate wireguard.exe",
+                filetypes=[("Executable", "*.exe"), ("All files", "*.*")],
+            )
+            if path:
+                self.wg_exe.set(path)
+
+        browse_btn = self._make_button(browse_frame, "Browse", browse, style="secondary", width=8)
+        browse_btn.pack(side="right", padx=(8, 0))
+
+    # --- Screen 3: Select Tunnel ---
+
+    def screen_tunnel(self):
+        self._make_label(self.container, "Select Tunnel", font=FONT_HEADING, fg=TEXT_BRIGHT).pack(anchor="w", pady=(0, 4))
+        self._make_label(self.container, "Choose which WireGuard tunnel to manage.", font=FONT_SMALL, fg=TEXT_DIM).pack(anchor="w", pady=(0, 16))
+
+        wg_exe = self.wg_exe.get()
+        self.tunnel_list = list_tunnels(wg_exe)
+
+        if not self.tunnel_name.get() and self.tunnel_list:
+            self.tunnel_name.set(self.tunnel_list[0])
+
+        self._make_label(self.container, "Tunnel", font=FONT_SMALL, fg=TEXT_DIM).pack(anchor="w", pady=(0, 4))
+
+        # Style the combobox
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("Dark.TCombobox",
+            fieldbackground=BG_INPUT, background=BG_INPUT,
+            foreground=TEXT_BRIGHT, bordercolor=BORDER,
+            arrowcolor=TEXT_DIM, selectbackground=ACCENT,
+            selectforeground=BG,
+        )
+
+        combo = ttk.Combobox(
+            self.container, textvariable=self.tunnel_name,
+            values=self.tunnel_list, state="readonly",
+            style="Dark.TCombobox", font=FONT_MONO,
+        )
+        combo.pack(fill="x", ipady=4, pady=(0, 12))
+
+        # Config path
+        self._make_label(self.container, "Config file path (auto-detected or enter manually)", font=FONT_SMALL, fg=TEXT_DIM).pack(anchor="w", pady=(8, 4))
+
+        detected_config = find_tunnel_config(self.tunnel_name.get(), wg_exe)
+        if detected_config and not self.config_path.get():
+            self.config_path.set(detected_config)
+
+        config_frame = tk.Frame(self.container, bg=BG)
+        config_frame.pack(fill="x")
+
+        config_entry = self._make_entry(config_frame, self.config_path)
+        config_entry.pack(side="left", fill="x", expand=True, ipady=6)
+
+        def browse_config():
+            path = filedialog.askopenfilename(
+                title="Locate WireGuard config",
+                filetypes=[("Config files", "*.conf"), ("All files", "*.*")],
+            )
+            if path:
+                self.config_path.set(path)
+
+        browse_btn = self._make_button(config_frame, "Browse", browse_config, style="secondary", width=8)
+        browse_btn.pack(side="right", padx=(8, 0))
+
+        # Update config path when tunnel changes
+        def on_tunnel_change(event):
+            new_config = find_tunnel_config(self.tunnel_name.get(), wg_exe)
+            if new_config:
+                self.config_path.set(new_config)
+
+        combo.bind("<<ComboboxSelected>>", on_tunnel_change)
+
+    # --- Screen 4: Install ---
+
+    def screen_install(self):
+        self._make_label(self.container, "Install", font=FONT_HEADING, fg=TEXT_BRIGHT).pack(anchor="w", pady=(0, 4))
+        self._make_label(self.container, "Ready to configure WG Bypass.", font=FONT_SMALL, fg=TEXT_DIM).pack(anchor="w", pady=(0, 16))
+
+        # Steps list
+        steps = [
+            "Check Python version",
+            "Install dependencies",
+            "Write configuration",
+            "Register with Firefox",
+            "Create scheduled task",
+        ]
+
+        self.step_labels = []
+        self.step_indicators = []
+
+        for step_text in steps:
+            row = tk.Frame(self.container, bg=BG)
+            row.pack(fill="x", pady=3)
+
+            indicator = tk.Label(row, text="  \u2022  ", font=FONT_BODY, fg=TEXT_DIM, bg=BG, width=4)
+            indicator.pack(side="left")
+
+            label = tk.Label(row, text=step_text, font=FONT_BODY, fg=TEXT, bg=BG, anchor="w")
+            label.pack(side="left", fill="x")
+
+            self.step_indicators.append(indicator)
+            self.step_labels.append(label)
+
+        # Progress bar
+        self.progress_var = tk.DoubleVar()
+        style = ttk.Style()
+        style.configure("Install.Horizontal.TProgressbar",
+            troughcolor=BG_INPUT, background=ACCENT,
+            bordercolor=BORDER, lightcolor=ACCENT, darkcolor=ACCENT,
+        )
+        self.progress = ttk.Progressbar(
+            self.container, variable=self.progress_var,
+            maximum=len(steps), style="Install.Horizontal.TProgressbar",
+        )
+        self.progress.pack(fill="x", pady=(16, 8))
+
+        self.install_status = tk.Label(self.container, text="", font=FONT_SMALL, fg=TEXT_DIM, bg=BG)
+        self.install_status.pack(anchor="w")
+
+    def run_install(self):
+        self.btn_next.configure(state="disabled")
+        self.btn_back.pack_forget()
+        thread = threading.Thread(target=self._install_thread, daemon=True)
+        thread.start()
+
+    def _step_ok(self, idx, msg=""):
+        self.root.after(0, lambda: self._update_step(idx, "\u2713", SUCCESS, msg))
+
+    def _step_fail(self, idx, msg=""):
+        self.root.after(0, lambda: self._update_step(idx, "\u2717", ERROR, msg))
+
+    def _step_active(self, idx):
+        self.root.after(0, lambda: self._update_step(idx, "\u2026", ACCENT, ""))
+
+    def _update_step(self, idx, symbol, color, msg):
+        self.step_indicators[idx].configure(text=f"  {symbol}  ", fg=color)
+        self.progress_var.set(idx + (1 if symbol == "\u2713" else 0.5))
+        if msg:
+            self.install_status.configure(text=msg, fg=color)
+
+    def _install_thread(self):
+        success = True
+
+        # Step 0: Check Python
+        self._step_active(0)
+        if check_python():
+            self._step_ok(0, f"Python {sys.version_info.major}.{sys.version_info.minor}")
+        else:
+            self._step_fail(0, "Python 3.8+ required")
+            success = False
+
+        if not success:
+            self._finish_install(False)
+            return
+
+        # Step 1: Install dependencies
+        self._step_active(1)
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--quiet", "dnspython>=2.3.0"],
+                capture_output=True, text=True, timeout=60,
+            )
+            if result.returncode == 0:
+                self._step_ok(1, "dnspython installed")
+            else:
+                self._step_fail(1, f"pip failed: {result.stderr[:80]}")
+                success = False
+        except Exception as e:
+            self._step_fail(1, str(e)[:80])
+            success = False
+
+        if not success:
+            self._finish_install(False)
+            return
+
+        # Step 2: Write config
+        self._step_active(2)
+        try:
+            config = {
+                "wireguard_config": self.config_path.get() or "/etc/wireguard/wg0.conf",
+                "tunnel_name": self.tunnel_name.get() or "wg0",
+                "cidr_mask": 24,
+                "dns_servers": ["1.1.1.1", "8.8.8.8"],
+                "refresh_interval_hours": 6,
+            }
+            with open(CONFIG_FILE, "w") as f:
+                json.dump(config, f, indent=2)
+            self._step_ok(2, "config.json written")
+        except Exception as e:
+            self._step_fail(2, str(e)[:80])
+            success = False
+
+        if not success:
+            self._finish_install(False)
+            return
+
+        # Step 3: Register native messaging host
+        self._step_active(3)
+        try:
+            self._register_native_host()
+            self._step_ok(3, "Native messaging registered")
+        except Exception as e:
+            self._step_fail(3, str(e)[:80])
+            success = False
+
+        if not success:
+            self._finish_install(False)
+            return
+
+        # Step 4: Scheduled task
+        self._step_active(4)
+        try:
+            self._create_scheduled_task()
+            self._step_ok(4, "Refresh task created (every 6h)")
+        except Exception as e:
+            # Non-fatal — may need admin
+            self._step_ok(4, "Skipped (needs admin)")
+
+        self._finish_install(True)
+
+    def _register_native_host(self):
+        """Register native messaging host with Firefox via registry + manifest."""
+        # Create the bat wrapper
+        bat_path = COMPANION_DIR / "wg_bypass.bat"
+        python_exe = sys.executable
+        with open(bat_path, "w") as f:
+            f.write(f'@echo off\n"{python_exe}" "{COMPANION_SCRIPT}" %*\n')
+
+        # Write manifest
+        manifest = {
+            "name": NATIVE_HOST_NAME,
+            "description": "WG Bypass companion script",
+            "path": str(bat_path),
+            "type": "stdio",
+            "allowed_extensions": [EXTENSION_ID],
+        }
+        manifest_path = COMPANION_DIR / "wg_bypass.json"
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f, indent=2)
+
+        # Write registry key
+        try:
+            key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, NATIVE_HOST_REGISTRY, 0, winreg.KEY_WRITE)
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(manifest_path))
+            winreg.CloseKey(key)
+        except Exception:
+            # Try HKLM if HKCU fails
+            key = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, NATIVE_HOST_REGISTRY, 0, winreg.KEY_WRITE)
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(manifest_path))
+            winreg.CloseKey(key)
+
+    def _create_scheduled_task(self):
+        """Create a Windows Task Scheduler task for periodic IP refresh."""
+        python_exe = sys.executable
+        task_name = "WGBypassRefresh"
+
+        # Delete existing task (ignore errors)
+        subprocess.run(
+            ["schtasks", "/Delete", "/TN", task_name, "/F"],
+            capture_output=True, timeout=10,
+        )
+
+        # Create new task every 6 hours
+        result = subprocess.run(
+            [
+                "schtasks", "/Create",
+                "/TN", task_name,
+                "/TR", f'"{python_exe}" "{COMPANION_SCRIPT}" --refresh',
+                "/SC", "HOURLY",
+                "/MO", "6",
+                "/F",
+            ],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr[:100])
+
+    def _finish_install(self, success):
+        def _update():
+            if success:
+                self.install_status.configure(text="Installation complete.", fg=SUCCESS)
+                self.btn_next.configure(state="normal", text="Next", command=self.go_next)
+            else:
+                self.install_status.configure(text="Installation failed. Check errors above.", fg=ERROR)
+                self.btn_next.configure(state="normal")
+
+        self.root.after(0, _update)
+
+    # --- Screen 5: Done ---
+
+    def screen_done(self):
+        spacer = tk.Frame(self.container, bg=BG, height=20)
+        spacer.pack()
+
+        icon = tk.Label(self.container, text="\u2713", font=(FONT_FAMILY, 36, "bold"), fg=SUCCESS, bg=BG)
+        icon.pack(pady=(0, 8))
+
+        title = tk.Label(self.container, text="Setup Complete", font=FONT_HEADING, fg=TEXT_BRIGHT, bg=BG)
+        title.pack(pady=(0, 16))
+
+        # Instructions
+        instructions = tk.Frame(self.container, bg=BG_PANEL, highlightthickness=1, highlightbackground=BORDER)
+        instructions.pack(fill="x", pady=(0, 16))
+
+        steps_text = (
+            "To load the Firefox extension:\n\n"
+            "1.  Open Firefox\n"
+            "2.  Go to  about:debugging#/runtime/this-firefox\n"
+            "3.  Click \"Load Temporary Add-on...\"\n"
+            "4.  Select  extension/manifest.json"
+        )
+        tk.Label(
+            instructions, text=steps_text, font=FONT_BODY,
+            fg=TEXT, bg=BG_PANEL, justify="left", anchor="w",
+        ).pack(padx=16, pady=12, anchor="w")
+
+        # Action buttons
+        btn_row = tk.Frame(self.container, bg=BG)
+        btn_row.pack(fill="x", pady=(0, 8))
+
+        def open_firefox():
+            try:
+                subprocess.Popen(["cmd", "/c", "start", "firefox", "about:debugging#/runtime/this-firefox"])
+            except Exception:
+                pass
+
+        def run_test():
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(COMPANION_SCRIPT), "--test"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                # Show in a simple toplevel
+                win = tk.Toplevel(self.root)
+                win.title("Test Results")
+                win.configure(bg=BG)
+                win.geometry("500x400")
+                text = tk.Text(win, bg=BG_INPUT, fg=TEXT, font=FONT_MONO, relief="flat", bd=0)
+                text.insert("1.0", result.stdout or result.stderr or "No output")
+                text.configure(state="disabled")
+                text.pack(fill="both", expand=True, padx=12, pady=12)
+            except Exception as e:
+                pass
+
+        open_btn = self._make_button(btn_row, "Open Firefox", open_firefox, style="primary", width=16)
+        open_btn.pack(side="left", padx=(0, 8))
+
+        test_btn = self._make_button(btn_row, "Test Connection", run_test, style="secondary", width=16)
+        test_btn.pack(side="left")
+
+
+def main():
+    root = tk.Tk()
+    app = WizardApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -5,6 +5,8 @@ WireGuard Bypass Companion Script
 Receives domain lists from the Firefox extension via Native Messaging,
 resolves them to IPs, computes WireGuard AllowedIPs exclusions,
 updates the WireGuard config, and restarts the tunnel.
+
+Supports auto-detection of WireGuard and interactive --setup mode.
 """
 
 import json
@@ -12,6 +14,7 @@ import logging
 import os
 import platform
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -58,17 +61,122 @@ def load_config():
     return defaults
 
 
+# --- Auto-Detection ---
+
+def auto_detect_wireguard():
+    """Auto-detect WireGuard installation, tunnels, and config paths."""
+    system = platform.system()
+    result = {
+        "system": system,
+        "exe_path": None,
+        "tunnels": [],
+        "config_paths": {},
+    }
+
+    if system == "Windows":
+        # Check registry
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WireGuard") as key:
+                install_dir, _ = winreg.QueryValueEx(key, "InstallDir")
+                candidate = Path(install_dir) / "wireguard.exe"
+                if candidate.is_file():
+                    result["exe_path"] = str(candidate)
+        except Exception:
+            pass
+
+        # Check default path
+        default = Path(r"C:\Program Files\WireGuard\wireguard.exe")
+        if not result["exe_path"] and default.is_file():
+            result["exe_path"] = str(default)
+
+        # Check PATH
+        if not result["exe_path"]:
+            which = shutil.which("wireguard")
+            if which:
+                result["exe_path"] = which
+
+        # Find tunnels via config directories
+        search_dirs = [
+            Path(os.environ.get("LOCALAPPDATA", "")) / "WireGuard" / "Configurations",
+            Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "WireGuard" / "Configurations",
+            Path(r"C:\WireGuard"),
+        ]
+        for d in search_dirs:
+            if d.is_dir():
+                for f in d.iterdir():
+                    if f.suffix in (".conf", ".dpapi") or f.name.endswith(".conf.dpapi"):
+                        name = f.stem.replace(".conf", "")
+                        if name not in result["tunnels"]:
+                            result["tunnels"].append(name)
+                            result["config_paths"][name] = str(f)
+
+    elif system == "Linux":
+        # Check for wg binary
+        for candidate in ["/usr/bin/wg", "/usr/local/bin/wg"]:
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                result["exe_path"] = candidate
+                break
+        if not result["exe_path"]:
+            which = shutil.which("wg")
+            if which:
+                result["exe_path"] = which
+
+        # Scan /etc/wireguard
+        wg_dir = Path("/etc/wireguard")
+        if wg_dir.is_dir():
+            for conf in wg_dir.glob("*.conf"):
+                name = conf.stem
+                result["tunnels"].append(name)
+                result["config_paths"][name] = str(conf)
+
+        # Check active interfaces
+        if result["exe_path"]:
+            try:
+                out = subprocess.run(
+                    ["sudo", "wg", "show", "interfaces"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if out.returncode == 0:
+                    for iface in out.stdout.strip().split():
+                        if iface and iface not in result["tunnels"]:
+                            result["tunnels"].append(iface)
+                            conf = f"/etc/wireguard/{iface}.conf"
+                            if os.path.isfile(conf):
+                                result["config_paths"][iface] = conf
+            except Exception:
+                pass
+
+    elif system == "Darwin":
+        # macOS
+        for candidate in ["/usr/local/bin/wg", "/opt/homebrew/bin/wg"]:
+            if os.path.isfile(candidate):
+                result["exe_path"] = candidate
+                break
+        if not result["exe_path"]:
+            which = shutil.which("wg")
+            if which:
+                result["exe_path"] = which
+
+        wg_dir = Path("/etc/wireguard")
+        if wg_dir.is_dir():
+            for conf in wg_dir.glob("*.conf"):
+                name = conf.stem
+                result["tunnels"].append(name)
+                result["config_paths"][name] = str(conf)
+
+    return result
+
+
 # --- Native Messaging ---
 
 def read_native_message():
-    """Read a message from stdin using the Native Messaging protocol.
-    4-byte little-endian length prefix followed by JSON bytes.
-    """
+    """Read a message from stdin using the Native Messaging protocol."""
     raw_length = sys.stdin.buffer.read(4)
     if not raw_length or len(raw_length) < 4:
         return None
     length = struct.unpack("<I", raw_length)[0]
-    if length > 1024 * 1024:  # 1MB safety limit
+    if length > 1024 * 1024:
         logger.error("Message too large: %d bytes", length)
         return None
     data = sys.stdin.buffer.read(length)
@@ -83,9 +191,7 @@ def read_native_message():
 
 
 def send_native_message(msg):
-    """Send a message to stdout using the Native Messaging protocol.
-    4-byte little-endian length prefix followed by JSON bytes.
-    """
+    """Send a message to stdout using the Native Messaging protocol."""
     data = json.dumps(msg).encode("utf-8")
     length = struct.pack("<I", len(data))
     sys.stdout.buffer.write(length)
@@ -96,12 +202,9 @@ def send_native_message(msg):
 # --- DNS Resolution ---
 
 def resolve_domain(domain, dns_servers=None):
-    """Resolve a domain name to a list of IPv4 addresses.
-    Uses dnspython if available, falls back to socket.
-    """
+    """Resolve a domain name to a list of IPv4 addresses."""
     addresses = []
 
-    # Try dnspython first
     try:
         import dns.resolver
         resolver = dns.resolver.Resolver()
@@ -117,7 +220,6 @@ def resolve_domain(domain, dns_servers=None):
         except Exception as e:
             logger.warning("DNS error for %s: %s", domain, e)
     except ImportError:
-        # Fallback to socket
         import socket
         try:
             results = socket.getaddrinfo(domain, None, socket.AF_INET)
@@ -134,39 +236,29 @@ def resolve_domain(domain, dns_servers=None):
 # --- CIDR / AllowedIPs Computation ---
 
 def get_cidr_for_ip(ip_str, mask=24):
-    """Get the CIDR block containing the given IP with the specified mask.
-    For example, 93.184.216.34 with mask 24 gives 93.184.216.0/24.
-    """
+    """Get the CIDR block containing the given IP with the specified mask."""
     network = IPv4Network(f"{ip_str}/{mask}", strict=False)
     return network
 
 
 def compute_allowed_ips(excluded_cidrs):
-    """Compute AllowedIPs = 0.0.0.0/0 minus the excluded CIDR blocks.
-    Returns a list of CIDR strings that cover everything except the exclusions.
-    """
+    """Compute AllowedIPs = 0.0.0.0/0 minus the excluded CIDR blocks."""
     if not excluded_cidrs:
         return ["0.0.0.0/0"]
 
-    # Start with the full IPv4 range
     full_range = IPv4Network("0.0.0.0/0")
-
-    # Collapse overlapping exclusions
     excluded = list(collapse_addresses(excluded_cidrs))
 
-    # Subtract each excluded range from the full range
     remaining = [full_range]
     for exc in excluded:
         new_remaining = []
         for net in remaining:
             if net.overlaps(exc):
-                # Exclude this CIDR from the network
                 new_remaining.extend(net.address_exclude(exc))
             else:
                 new_remaining.append(net)
         remaining = new_remaining
 
-    # Sort and return as strings
     remaining.sort(key=lambda n: (n.network_address, n.prefixlen))
     return [str(n) for n in remaining]
 
@@ -185,13 +277,10 @@ def update_wireguard_config(config_path, new_allowed_ips):
 
     allowed_ips_str = ", ".join(new_allowed_ips)
 
-    # Replace AllowedIPs in the [Peer] section
-    # Match the AllowedIPs line (may span multiple lines with backslash continuation)
     pattern = r"(AllowedIPs\s*=\s*)([^\n]+(?:\\\n[^\n]+)*)"
     new_content, count = re.subn(pattern, rf"\g<1>{allowed_ips_str}", content)
 
     if count == 0:
-        # No existing AllowedIPs found; try to add after [Peer]
         peer_pattern = r"(\[Peer\][^\[]*)"
         match = re.search(peer_pattern, content, re.DOTALL)
         if match:
@@ -217,19 +306,7 @@ def restart_wireguard(tunnel_name, config_path):
     logger.info("Restarting WireGuard tunnel '%s' on %s", tunnel_name, system)
 
     try:
-        if system == "linux":
-            subprocess.run(
-                ["sudo", "wg-quick", "down", tunnel_name],
-                capture_output=True, timeout=15
-            )
-            result = subprocess.run(
-                ["sudo", "wg-quick", "up", tunnel_name],
-                capture_output=True, text=True, timeout=15
-            )
-            if result.returncode != 0:
-                raise RuntimeError(f"wg-quick up failed: {result.stderr}")
-
-        elif system == "darwin":
+        if system in ("linux", "darwin"):
             subprocess.run(
                 ["sudo", "wg-quick", "down", tunnel_name],
                 capture_output=True, timeout=15
@@ -242,7 +319,6 @@ def restart_wireguard(tunnel_name, config_path):
                 raise RuntimeError(f"wg-quick up failed: {result.stderr}")
 
         elif system == "windows":
-            # Use wireguard.exe CLI on Windows
             subprocess.run(
                 ["wireguard.exe", "/uninstalltunnelservice", tunnel_name],
                 capture_output=True, timeout=15
@@ -281,14 +357,12 @@ def process_request(request, config):
 
     logger.info("Processing bypass for %d domains: %s", len(domains), ", ".join(domains))
 
-    # Save domains list
     try:
         with open(DOMAINS_FILE, "w") as f:
             json.dump({"domains": domains, "updated": True}, f, indent=2)
     except Exception as e:
         logger.error("Failed to save domains file: %s", e)
 
-    # Resolve all domains to IPs
     all_ips = []
     resolution_results = {}
     for domain in domains:
@@ -304,7 +378,6 @@ def process_request(request, config):
             "resolution": resolution_results,
         }
 
-    # Compute excluded CIDRs
     excluded_cidrs = []
     seen = set()
     for ip_str in all_ips:
@@ -317,18 +390,15 @@ def process_request(request, config):
     logger.info("Excluding %d CIDR blocks: %s", len(excluded_cidrs),
                 ", ".join(str(c) for c in excluded_cidrs))
 
-    # Compute new AllowedIPs
     new_allowed_ips = compute_allowed_ips(excluded_cidrs)
     logger.info("New AllowedIPs has %d entries", len(new_allowed_ips))
 
-    # Update WireGuard config
     try:
         update_wireguard_config(config_path, new_allowed_ips)
     except Exception as e:
         logger.error("Failed to update config: %s", e)
         return {"success": False, "error": f"Failed to update config: {e}"}
 
-    # Restart tunnel
     try:
         restart_wireguard(tunnel_name, config_path)
     except Exception as e:
@@ -362,11 +432,41 @@ def run_native_messaging():
 
     if message.get("action") == "update_bypass":
         response = process_request(message, config)
+    elif message.get("action") == "ping":
+        response = {"success": True, "pong": True}
     else:
         response = {"success": False, "error": f"Unknown action: {message.get('action')}"}
 
     send_native_message(response)
     logger.info("Response sent: success=%s", response.get("success"))
+
+
+def run_refresh():
+    """Re-resolve IPs for previously saved domains and update WireGuard config."""
+    logger.info("Running scheduled refresh")
+    config = load_config()
+
+    try:
+        with open(DOMAINS_FILE, "r") as f:
+            data = json.load(f)
+        domains = data.get("domains", [])
+    except (FileNotFoundError, json.JSONDecodeError):
+        logger.info("No domains file found, nothing to refresh")
+        print("No saved domains to refresh.")
+        return
+
+    if not domains:
+        print("No domains to refresh.")
+        return
+
+    print(f"Refreshing {len(domains)} domains...")
+    request = {"domains": domains}
+    result = process_request(request, config)
+
+    if result.get("success"):
+        print(f"Refresh complete: {result.get('message', '')}")
+    else:
+        print(f"Refresh failed: {result.get('error', 'Unknown error')}")
 
 
 def run_test_mode():
@@ -382,7 +482,6 @@ def run_test_mode():
     print(f"  CIDR mask:        /{config['cidr_mask']}")
     print(f"  DNS servers:      {', '.join(config.get('dns_servers', []))}")
 
-    # Test domain resolution
     test_domains = ["example.com", "google.com"]
     print(f"\nTest: resolving {', '.join(test_domains)}...")
     dns_servers = config.get("dns_servers")
@@ -390,12 +489,10 @@ def run_test_mode():
     for domain in test_domains:
         ips = resolve_domain(domain, dns_servers)
         print(f"  {domain} -> {', '.join(ips) if ips else 'FAILED'}")
-
         if ips:
             cidr = get_cidr_for_ip(ips[0], config["cidr_mask"])
             print(f"    CIDR block: {cidr}")
 
-    # Test AllowedIPs computation
     print(f"\nTest: computing AllowedIPs exclusion...")
     test_cidrs = [IPv4Network("93.184.216.0/24"), IPv4Network("142.250.80.0/24")]
     allowed = compute_allowed_ips(test_cidrs)
@@ -409,7 +506,6 @@ def run_test_mode():
             print(f"    {a}")
         print(f"    ... and {len(allowed) - 5} more")
 
-    # Check WireGuard config exists
     wg_config = config["wireguard_config"]
     if os.path.exists(wg_config):
         print(f"\nWireGuard config found: {wg_config}")
@@ -417,7 +513,6 @@ def run_test_mode():
         print(f"\nWireGuard config NOT found: {wg_config}")
         print("  (This is expected if WireGuard is not installed or config path differs)")
 
-    # Check native messaging manifest
     system = platform.system().lower()
     if system == "linux":
         manifest_path = os.path.expanduser("~/.mozilla/native-messaging-hosts/wg_bypass.json")
@@ -441,10 +536,87 @@ def run_test_mode():
     print("=" * 60)
 
 
+def run_setup():
+    """Interactive setup that auto-detects WireGuard and writes config.json."""
+    print("=" * 60)
+    print("WireGuard Bypass Companion - Setup")
+    print("=" * 60)
+
+    print("\nDetecting WireGuard installation...")
+    detection = auto_detect_wireguard()
+
+    print(f"  Platform:   {detection['system']}")
+    print(f"  WG binary:  {detection['exe_path'] or 'not found'}")
+    print(f"  Tunnels:    {', '.join(detection['tunnels']) if detection['tunnels'] else 'none detected'}")
+
+    if detection["config_paths"]:
+        print("  Configs:")
+        for name, path in detection["config_paths"].items():
+            print(f"    {name}: {path}")
+
+    # Determine config values
+    tunnel_name = detection["tunnels"][0] if detection["tunnels"] else "wg0"
+    config_path = detection["config_paths"].get(tunnel_name, "")
+
+    if not config_path:
+        if detection["system"] == "Windows":
+            config_path = f"C:\\WireGuard\\{tunnel_name}.conf"
+        else:
+            config_path = f"/etc/wireguard/{tunnel_name}.conf"
+
+    config = {
+        "wireguard_config": config_path,
+        "tunnel_name": tunnel_name,
+        "cidr_mask": 24,
+        "dns_servers": ["1.1.1.1", "8.8.8.8"],
+        "refresh_interval_hours": 6,
+    }
+
+    print(f"\nWriting config.json...")
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(config, f, indent=2)
+
+    print(f"  {CONFIG_FILE}")
+    print(f"\nConfiguration:")
+    print(f"  wireguard_config: {config['wireguard_config']}")
+    print(f"  tunnel_name:      {config['tunnel_name']}")
+    print(f"  cidr_mask:        /{config['cidr_mask']}")
+    print(f"  dns_servers:      {', '.join(config['dns_servers'])}")
+
+    # Output JSON for machine consumption
+    print(f"\n---JSON---")
+    print(json.dumps({
+        "detection": {
+            "system": detection["system"],
+            "exe_path": detection["exe_path"],
+            "tunnels": detection["tunnels"],
+            "config_paths": detection["config_paths"],
+        },
+        "config": config,
+    }, indent=2))
+
+    print(f"\nSetup complete. Run --test to verify.")
+    print("=" * 60)
+
+
 def main():
-    """Entry point: run in test mode if --test flag is passed, otherwise native messaging."""
-    if len(sys.argv) > 1 and sys.argv[1] == "--test":
-        run_test_mode()
+    """Entry point."""
+    if len(sys.argv) > 1:
+        flag = sys.argv[1]
+        if flag == "--test":
+            run_test_mode()
+        elif flag == "--setup":
+            run_setup()
+        elif flag == "--refresh":
+            run_refresh()
+        elif flag == "--detect":
+            # Machine-readable detection output
+            detection = auto_detect_wireguard()
+            print(json.dumps(detection, indent=2))
+        else:
+            print(f"Unknown flag: {flag}")
+            print("Usage: wg_bypass_companion.py [--test | --setup | --refresh | --detect]")
+            sys.exit(1)
     else:
         try:
             run_native_messaging()
