@@ -551,6 +551,34 @@ class WizardApp:
                 self.continue_btn.configure(state="disabled", bg=BORDER)
 
     def screen_export_config(self):
+        # Auto-scan for exported .conf on screen load
+        if not self.exported_conf.get():
+            tunnel = self.tunnel_name.get()
+            userprofile = Path(os.environ.get("USERPROFILE", ""))
+            search_dirs = [
+                userprofile / "Documents",
+                userprofile / "Desktop",
+                userprofile / "Downloads",
+                userprofile / "OneDrive" / "Desktop",
+                userprofile / "OneDrive" / "Documents",
+                Path(r"C:\Program Files\WireGuard"),
+                Path(r"C:\Program Files\WireGuard\Data\Configurations"),
+            ]
+            for d in search_dirs:
+                # Try exact tunnel name match first
+                candidate = d / f"{tunnel}.conf"
+                if candidate.is_file() and validate_wireguard_conf(str(candidate)):
+                    self.exported_conf.set(str(candidate))
+                    self.config_path.set(str(candidate))
+                    break
+                # Try any .conf file in the dir
+                if d.is_dir():
+                    for f in d.glob("*.conf"):
+                        if validate_wireguard_conf(str(f)):
+                            self.exported_conf.set(str(f))
+                            self.config_path.set(str(f))
+                            break
+
         # If we already have a valid plain config, auto-advance
         if self.exported_conf.get() and validate_wireguard_conf(self.exported_conf.get()):
             self.config_path.set(self.exported_conf.get())
@@ -788,18 +816,39 @@ class WizardApp:
         # Step 2: Write config
         self._step_active(2)
         try:
+            config_path = self.config_path.get() or self.exported_conf.get()
+            # Normalize path separators for JSON safety
+            config_path = config_path.replace("\\\\", "\\") if config_path else ""
+
+            tunnel_name = self.tunnel_name.get() or "wg0"
+
+            # Read existing config.json if it exists to preserve any fields
+            existing = {}
+            if CONFIG_FILE.is_file():
+                try:
+                    with open(CONFIG_FILE, "r") as f:
+                        existing = json.load(f)
+                except Exception:
+                    pass
+
             config = {
-                "wireguard_config": self.config_path.get() or "/etc/wireguard/wg0.conf",
-                "tunnel_name": self.tunnel_name.get() or "wg0",
+                **existing,
+                "wireguard_config": config_path,
+                "wireguard_config_path": config_path,  # alias for compatibility
+                "tunnel_name": tunnel_name,
                 "cidr_mask": 24,
                 "dns_servers": ["1.1.1.1", "8.8.8.8"],
                 "refresh_interval_hours": 6,
+                "wireguard_exe": self.wg_exe.get() or "",
             }
-            with open(CONFIG_FILE, "w") as f:
-                json.dump(config, f, indent=2)
-            self._step_ok(2, "config.json written")
+
+            CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(config, f, indent=2, ensure_ascii=False)
+
+            self._step_ok(2, f"Config saved: {tunnel_name}")
         except Exception as e:
-            self._step_fail(2, str(e)[:80])
+            self._step_fail(2, f"Config write failed: {str(e)[:80]}")
             success = False
 
         if not success:
