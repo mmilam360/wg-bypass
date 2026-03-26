@@ -880,35 +880,56 @@ class WizardApp:
         self._finish_install(True)
 
     def _register_native_host(self):
-        """Register native messaging host with Firefox via registry + manifest."""
-        # Create the bat wrapper
-        bat_path = COMPANION_DIR / "wg_bypass.bat"
+        """Register native messaging host - multiple methods for reliability."""
+        # Create the bat wrapper with quoted paths
+        bat_path = COMPANION_DIR / "wg_bypass_run.bat"
         python_exe = sys.executable
         with open(bat_path, "w") as f:
-            f.write(f'@echo off\n"{python_exe}" "{COMPANION_SCRIPT}" %*\n')
+            f.write("@echo off\n")
+            f.write(f'"{python_exe}" "{COMPANION_SCRIPT}" %*\n')
 
-        # Write manifest
+        # Write manifest pointing to the bat
         manifest = {
-            "name": NATIVE_HOST_NAME,
+            "name": "wg_bypass",
             "description": "WG Bypass companion script",
             "path": str(bat_path),
             "type": "stdio",
-            "allowed_extensions": [EXTENSION_ID],
+            "allowed_extensions": ["wg-bypass@example.com"]
         }
+
+        # Write manifest to companion dir
         manifest_path = COMPANION_DIR / "wg_bypass.json"
         with open(manifest_path, "w") as f:
             json.dump(manifest, f, indent=2)
 
-        # Write registry key
+        # Also write to Firefox native messaging hosts dir (Firefox checks this automatically)
+        appdata = Path(os.environ.get("APPDATA", ""))
+        firefox_nm_dir = appdata / "Mozilla" / "NativeMessagingHosts"
+        firefox_nm_dir.mkdir(parents=True, exist_ok=True)
+        firefox_manifest_path = firefox_nm_dir / "wg_bypass.json"
+        with open(firefox_manifest_path, "w") as f:
+            json.dump(manifest, f, indent=2)
+
+        # Register in Windows registry - try HKCU first, then HKLM
+        registry_key = r"SOFTWARE\Mozilla\NativeMessagingHosts\wg_bypass"
+        registered = False
+
         try:
-            key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, NATIVE_HOST_REGISTRY, 0, winreg.KEY_WRITE)
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(manifest_path))
-            winreg.CloseKey(key)
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, registry_key, 0, winreg.KEY_WRITE) as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(manifest_path))
+            registered = True
         except Exception:
-            # Try HKLM if HKCU fails
-            key = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, NATIVE_HOST_REGISTRY, 0, winreg.KEY_WRITE)
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(manifest_path))
-            winreg.CloseKey(key)
+            pass
+
+        try:
+            with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, registry_key, 0, winreg.KEY_WRITE) as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(manifest_path))
+            registered = True
+        except Exception:
+            pass
+
+        if not registered and not firefox_manifest_path.is_file():
+            raise RuntimeError("Could not register. Try running as Administrator.")
 
     def _create_scheduled_task(self):
         """Create a Windows Task Scheduler task for periodic IP refresh."""

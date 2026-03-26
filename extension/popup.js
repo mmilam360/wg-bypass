@@ -21,18 +21,25 @@
   const importFile = $("#import-file");
   const domainCountEl = $("#domain-count");
 
+  const tunnelStatusEl = $("#tunnel-status");
+  const tunnelNameDisplay = $("#tunnel-name-display");
+
   let currentDomain = null;
   let bypassedDomains = [];
 
   // --- Init ---
 
   async function init() {
+    // Hide settings fields by default
+    settingsView.classList.remove("open");
+
     await loadDomains();
     await loadCurrentTab();
     renderDomainList();
     updateBypassButton();
     await loadSettings();
     checkCompanionStatus();
+    await fetchAutoConfig();
   }
 
   // --- Companion Status ---
@@ -48,6 +55,45 @@
     }).catch(() => {
       // Stay disconnected
     });
+  }
+
+  // --- Auto Config ---
+
+  async function fetchAutoConfig() {
+    try {
+      const response = await browser.runtime.sendMessage({ action: "get_config" });
+      if (response && response.success) {
+        // Show tunnel name in UI
+        const tunnel = response.tunnel_name || "Unknown";
+        tunnelNameDisplay.textContent = "Tunnel: " + tunnel;
+        tunnelStatusEl.classList.add("active");
+
+        // Auto-populate settings fields with config values
+        if (response.wireguard_config) {
+          $("#config-path").value = response.wireguard_config;
+        }
+        if (response.tunnel_name) {
+          $("#tunnel-name").value = response.tunnel_name;
+        }
+        if (response.refresh_interval_hours) {
+          $("#refresh-interval").value = String(response.refresh_interval_hours);
+        }
+
+        // Save to local storage so settings persist
+        const settings = {
+          configPath: response.wireguard_config || "",
+          tunnelName: response.tunnel_name || "",
+          refreshInterval: response.refresh_interval_hours || 6,
+        };
+        await browser.storage.local.set({ settings });
+      } else {
+        tunnelNameDisplay.textContent = "Companion not installed";
+        tunnelStatusEl.classList.add("error");
+      }
+    } catch (e) {
+      tunnelNameDisplay.textContent = "Companion not installed";
+      tunnelStatusEl.classList.add("error");
+    }
   }
 
   // --- Storage ---

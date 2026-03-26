@@ -91,6 +91,9 @@
     if (message.action === "ping") {
       return handlePing();
     }
+    if (message.action === "get_config") {
+      return handleGetConfig();
+    }
     return Promise.resolve({ error: "Unknown action" });
   });
 
@@ -107,6 +110,15 @@
       };
 
       const response = await sendToCompanion(request);
+      return response;
+    } catch (e) {
+      return { success: false, error: e.message };
+    }
+  }
+
+  async function handleGetConfig() {
+    try {
+      const response = await sendToCompanion({ action: "get_config" });
       return response;
     } catch (e) {
       return { success: false, error: e.message };

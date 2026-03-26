@@ -140,6 +140,21 @@ body {
   flex-shrink: 0;
 }
 
+.tunnel-status {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.tunnel-status.active {
+  color: var(--accent-dim);
+}
+.tunnel-status.error {
+  color: var(--error);
+}
+
 .bypass-btn {
   display: flex;
   align-items: center;

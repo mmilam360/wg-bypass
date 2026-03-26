@@ -464,6 +464,16 @@ def run_native_messaging():
 
     logger.info("Received action: %s", message.get("action", "unknown"))
 
+    if message.get("action") == "get_config":
+        response = {
+            "success": True,
+            "tunnel_name": config.get("tunnel_name", ""),
+            "wireguard_config": config.get("wireguard_config", config.get("wireguard_config_path", "")),
+            "refresh_interval_hours": config.get("refresh_interval_hours", 6),
+        }
+        send_native_message(response)
+        return
+
     if message.get("action") == "update_bypass":
         response = process_request(message, config)
     elif message.get("action") == "ping":
