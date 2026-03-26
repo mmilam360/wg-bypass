@@ -96,7 +96,22 @@ def auto_detect_wireguard():
             if which:
                 result["exe_path"] = which
 
-        # Find tunnels via config directories
+        # Use WireGuard CLI to list installed tunnels (works with .dpapi)
+        if result["exe_path"]:
+            try:
+                cli_result = subprocess.run(
+                    [result["exe_path"], "/installedtunnels"],
+                    capture_output=True, text=True, timeout=5
+                )
+                if cli_result.returncode == 0:
+                    for line in cli_result.stdout.strip().splitlines():
+                        name = line.strip()
+                        if name and name not in result["tunnels"]:
+                            result["tunnels"].append(name)
+            except Exception:
+                pass
+
+        # Fallback: find tunnels via config directories (.dpapi files)
         search_dirs = [
             Path(os.environ.get("LOCALAPPDATA", "")) / "WireGuard" / "Configurations",
             Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "WireGuard" / "Configurations",
@@ -110,6 +125,25 @@ def auto_detect_wireguard():
                         if name not in result["tunnels"]:
                             result["tunnels"].append(name)
                             result["config_paths"][name] = str(f)
+
+        # Search common export locations for plain .conf files
+        userprofile = Path(os.environ.get("USERPROFILE", ""))
+        export_dirs = [
+            userprofile / "Documents",
+            userprofile / "Desktop",
+            userprofile / "Downloads",
+            Path(r"C:\Program Files\WireGuard"),
+        ]
+        for d in export_dirs:
+            if d.is_dir():
+                for f in d.glob("*.conf"):
+                    name = f.stem
+                    # Prefer plain .conf over .dpapi
+                    if name in result["tunnels"]:
+                        result["config_paths"][name] = str(f)
+                    else:
+                        result["tunnels"].append(name)
+                        result["config_paths"][name] = str(f)
 
     elif system == "Linux":
         # Check for wg binary

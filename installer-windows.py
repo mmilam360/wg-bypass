@@ -95,24 +95,11 @@ def list_tunnels(wg_exe):
     """List WireGuard tunnel names from the system."""
     tunnels = []
 
-    # Try to list via config files in LocalAppData
-    if WG_TUNNEL_DIR.is_dir():
-        for f in WG_TUNNEL_DIR.glob("*.conf.dpapi"):
-            tunnels.append(f.stem.replace(".conf", ""))
-
-    # Also check Program Files WireGuard Data
-    wg_data = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "WireGuard" / "Configurations"
-    if wg_data.is_dir():
-        for f in wg_data.glob("*.conf.dpapi"):
-            name = f.stem.replace(".conf", "")
-            if name not in tunnels:
-                tunnels.append(name)
-
-    # Try CLI approach
+    # Try WireGuard CLI to list installed tunnels (works with .dpapi files)
     if wg_exe:
         try:
             result = subprocess.run(
-                [wg_exe, "/dumpinterfaces"],
+                [wg_exe, "/installedtunnels"],
                 capture_output=True, text=True, timeout=5
             )
             if result.returncode == 0:
@@ -123,7 +110,20 @@ def list_tunnels(wg_exe):
         except Exception:
             pass
 
-    # Check /etc/wireguard equivalent on Windows (rarely used)
+    # Fallback: scan for .conf.dpapi files and extract names
+    if not tunnels:
+        if WG_TUNNEL_DIR.is_dir():
+            for f in WG_TUNNEL_DIR.glob("*.conf.dpapi"):
+                tunnels.append(f.stem.replace(".conf", ""))
+
+        wg_data = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "WireGuard" / "Configurations"
+        if wg_data.is_dir():
+            for f in wg_data.glob("*.conf.dpapi"):
+                name = f.stem.replace(".conf", "")
+                if name not in tunnels:
+                    tunnels.append(name)
+
+    # Check for plain .conf files (rarely used on Windows)
     wg_etc = Path(r"C:\WireGuard")
     if wg_etc.is_dir():
         for f in wg_etc.glob("*.conf"):
@@ -135,11 +135,28 @@ def list_tunnels(wg_exe):
 
 
 def find_tunnel_config(tunnel_name, wg_exe):
-    """Find the .conf path for a given tunnel."""
+    """Find the .conf path for a given tunnel. Checks exported locations first."""
+    # Check common export locations for plain .conf files first
+    userprofile = Path(os.environ.get("USERPROFILE", ""))
+    export_dirs = []
+    if userprofile:
+        export_dirs.extend([
+            userprofile / "Documents",
+            userprofile / "Desktop",
+            userprofile / "Downloads",
+        ])
+
+    for d in export_dirs:
+        candidate = d / f"{tunnel_name}.conf"
+        if candidate.is_file():
+            return str(candidate)
+
+    # Check WireGuard system directories
     search_dirs = [
         WG_TUNNEL_DIR,
         Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "WireGuard" / "Configurations",
         Path(r"C:\WireGuard"),
+        Path(r"C:\Program Files\WireGuard"),
     ]
     for d in search_dirs:
         candidate = d / f"{tunnel_name}.conf"
@@ -150,6 +167,23 @@ def find_tunnel_config(tunnel_name, wg_exe):
             return str(dpapi)
 
     return ""
+
+
+def is_dpapi_config(path):
+    """Check if a config path points to an encrypted .dpapi file."""
+    return path.endswith(".conf.dpapi") or path.endswith(".dpapi")
+
+
+def validate_wireguard_conf(path):
+    """Validate that a file is a valid plain-text WireGuard config."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+        has_interface = "[Interface]" in content
+        has_peer = "[Peer]" in content
+        return has_interface and has_peer
+    except (UnicodeDecodeError, PermissionError, FileNotFoundError):
+        return False
 
 
 def check_python():
@@ -176,7 +210,7 @@ class WizardApp:
         self.root.resizable(False, False)
 
         # Center on screen
-        w, h = 520, 480
+        w, h = 520, 560
         x = (self.root.winfo_screenwidth() - w) // 2
         y = (self.root.winfo_screenheight() - h) // 2
         self.root.geometry(f"{w}x{h}+{x}+{y}")
@@ -207,10 +241,13 @@ class WizardApp:
         self.dots_frame = tk.Frame(self.nav, bg=BG)
         self.dots_frame.pack(side="left", padx=(60, 0))
 
+        self.exported_conf = tk.StringVar()
+
         self.screens = [
             self.screen_welcome,
             self.screen_detect,
             self.screen_tunnel,
+            self.screen_export_config,
             self.screen_install,
             self.screen_done,
         ]
@@ -275,15 +312,19 @@ class WizardApp:
         self.btn_back.pack_forget()
         self.btn_next.pack_forget()
 
-        if idx > 0 and idx < 4:
+        if idx > 0 and idx < 5:
             self.btn_back.pack(side="left")
-        if idx < 3:
+        if idx < 4:
+            self.btn_next.configure(text="Next", command=self.go_next)
             self.btn_next.pack(side="right")
         if idx == 3:
+            # Export screen — Next only enabled when valid .conf selected
+            self._update_export_next_state()
+        if idx == 4:
             # Install screen — show Install button
             self.btn_next.configure(text="Install", command=self.run_install)
             self.btn_next.pack(side="right")
-        if idx == 4:
+        if idx == 5:
             self.btn_next.configure(text="Finish", command=self.root.destroy)
             self.btn_next.pack(side="right")
 
@@ -415,39 +456,165 @@ class WizardApp:
         )
         combo.pack(fill="x", ipady=4, pady=(0, 12))
 
-        # Config path
-        self._make_label(self.container, "Config file path (auto-detected or enter manually)", font=FONT_SMALL, fg=TEXT_DIM).pack(anchor="w", pady=(8, 4))
-
+        # Auto-detect config path for selected tunnel
         detected_config = find_tunnel_config(self.tunnel_name.get(), wg_exe)
         if detected_config and not self.config_path.get():
             self.config_path.set(detected_config)
 
-        config_frame = tk.Frame(self.container, bg=BG)
-        config_frame.pack(fill="x")
-
-        config_entry = self._make_entry(config_frame, self.config_path)
-        config_entry.pack(side="left", fill="x", expand=True, ipady=6)
-
-        def browse_config():
-            path = filedialog.askopenfilename(
-                title="Locate WireGuard config",
-                filetypes=[("Config files", "*.conf"), ("All files", "*.*")],
+        # Show detected config info
+        config_path = self.config_path.get()
+        if config_path and is_dpapi_config(config_path):
+            info = tk.Label(
+                self.container,
+                text="Config is encrypted (.dpapi). You'll export a plain copy next.",
+                font=FONT_SMALL, fg=WARN, bg=BG, anchor="w",
             )
-            if path:
-                self.config_path.set(path)
-
-        browse_btn = self._make_button(config_frame, "Browse", browse_config, style="secondary", width=8)
-        browse_btn.pack(side="right", padx=(8, 0))
+            info.pack(anchor="w", pady=(4, 0))
+        elif config_path and validate_wireguard_conf(config_path):
+            info = tk.Label(
+                self.container,
+                text=f"Plain config found: {config_path}",
+                font=FONT_SMALL, fg=SUCCESS, bg=BG, anchor="w", wraplength=460,
+            )
+            info.pack(anchor="w", pady=(4, 0))
+            # Pre-set exported conf so export screen can be skipped
+            self.exported_conf.set(config_path)
 
         # Update config path when tunnel changes
         def on_tunnel_change(event):
             new_config = find_tunnel_config(self.tunnel_name.get(), wg_exe)
             if new_config:
                 self.config_path.set(new_config)
+                if not is_dpapi_config(new_config) and validate_wireguard_conf(new_config):
+                    self.exported_conf.set(new_config)
+                else:
+                    self.exported_conf.set("")
 
         combo.bind("<<ComboboxSelected>>", on_tunnel_change)
 
-    # --- Screen 4: Install ---
+    # --- Screen 4: Export Config (DPAPI handling) ---
+
+    def _update_export_next_state(self):
+        """Enable/disable Next based on whether a valid .conf is selected."""
+        path = self.exported_conf.get()
+        if path and validate_wireguard_conf(path):
+            self.btn_next.configure(state="normal")
+        else:
+            self.btn_next.configure(state="disabled")
+
+    def screen_export_config(self):
+        # If we already have a valid plain config, auto-advance
+        if self.exported_conf.get() and validate_wireguard_conf(self.exported_conf.get()):
+            self.config_path.set(self.exported_conf.get())
+            self.root.after(100, self.go_next)
+            return
+
+        tunnel = self.tunnel_name.get() or "YourTunnel"
+        userprofile = os.environ.get("USERPROFILE", r"C:\Users\You")
+
+        self._make_label(self.container, "Export Config", font=FONT_HEADING, fg=TEXT_BRIGHT).pack(anchor="w", pady=(0, 4))
+
+        # Warning box
+        warn_frame = tk.Frame(self.container, bg=BG_PANEL, highlightthickness=1, highlightbackground=WARN)
+        warn_frame.pack(fill="x", pady=(4, 8))
+
+        warn_text = (
+            "WireGuard encrypts your config file for security.\n"
+            "We need a plain-text copy to manage your bypass rules."
+        )
+        tk.Label(warn_frame, text=warn_text, font=FONT_BODY, fg=WARN, bg=BG_PANEL,
+                 justify="left", anchor="w").pack(padx=12, pady=8, anchor="w")
+
+        # Steps
+        steps_text = (
+            f"1.  Open the WireGuard app (taskbar icon)\n"
+            f"2.  Click on your tunnel: \"{tunnel}\"\n"
+            f"3.  Click the Edit button (pencil icon)\n"
+            f"4.  Click \"Export to file...\"\n"
+            f"5.  Save the file \u2014 we suggest:\n"
+            f"      {userprofile}\\Documents\\{tunnel}.conf\n\n"
+            f"Then click Browse below to select the exported file."
+        )
+        tk.Label(self.container, text=steps_text, font=FONT_BODY, fg=TEXT, bg=BG,
+                 justify="left", anchor="w").pack(anchor="w", pady=(4, 8))
+
+        # Action buttons row
+        action_row = tk.Frame(self.container, bg=BG)
+        action_row.pack(fill="x", pady=(0, 8))
+
+        def open_wireguard():
+            wg = self.wg_exe.get()
+            if wg:
+                try:
+                    subprocess.Popen([wg])
+                except Exception:
+                    pass
+
+        open_btn = self._make_button(action_row, "Open WireGuard App", open_wireguard, style="secondary", width=18)
+        open_btn.pack(side="left")
+
+        # Browse for exported .conf
+        browse_frame = tk.Frame(self.container, bg=BG)
+        browse_frame.pack(fill="x", pady=(0, 4))
+
+        conf_entry = self._make_entry(browse_frame, self.exported_conf)
+        conf_entry.pack(side="left", fill="x", expand=True, ipady=6)
+
+        self.export_status = tk.Label(self.container, text="", font=FONT_SMALL, fg=TEXT_DIM, bg=BG, anchor="w")
+        self.export_status.pack(anchor="w", pady=(2, 0))
+
+        def browse_exported():
+            path = filedialog.askopenfilename(
+                title="Select exported WireGuard config",
+                filetypes=[("WireGuard Config", "*.conf"), ("All files", "*.*")],
+                initialdir=os.path.join(userprofile, "Documents"),
+            )
+            if path:
+                self.exported_conf.set(path)
+                check_exported()
+
+        def check_exported(*args):
+            path = self.exported_conf.get()
+            if not path:
+                self.export_status.configure(text="", fg=TEXT_DIM)
+                self.btn_next.configure(state="disabled")
+                return
+            if not os.path.isfile(path):
+                self.export_status.configure(text="File not found.", fg=ERROR)
+                self.btn_next.configure(state="disabled")
+                return
+            if validate_wireguard_conf(path):
+                self.export_status.configure(text="Valid WireGuard config.", fg=SUCCESS)
+                self.config_path.set(path)
+                self.btn_next.configure(state="normal")
+            else:
+                self.export_status.configure(text="Not a valid config (missing [Interface] or [Peer]).", fg=ERROR)
+                self.btn_next.configure(state="disabled")
+
+        browse_btn = self._make_button(browse_frame, "Browse", browse_exported, style="primary", width=8)
+        browse_btn.pack(side="right", padx=(8, 0))
+
+        # Re-validate when text changes
+        self.exported_conf.trace_add("write", check_exported)
+
+        # Why note
+        why_frame = tk.Frame(self.container, bg=BG_PANEL, highlightthickness=1, highlightbackground=BORDER)
+        why_frame.pack(fill="x", pady=(8, 0))
+
+        why_text = (
+            "Why do we need this?\n"
+            "WireGuard encrypts configs to protect your private key. "
+            "The bypass tool needs to modify AllowedIPs to route traffic "
+            "around blocked sites. Your private key stays in WireGuard \u2014 "
+            "we only need the routing configuration."
+        )
+        tk.Label(why_frame, text=why_text, font=FONT_SMALL, fg=TEXT_DIM, bg=BG_PANEL,
+                 justify="left", anchor="w", wraplength=440).pack(padx=12, pady=8, anchor="w")
+
+        # Initial state
+        check_exported()
+
+    # --- Screen 5: Install ---
 
     def screen_install(self):
         self._make_label(self.container, "Install", font=FONT_HEADING, fg=TEXT_BRIGHT).pack(anchor="w", pady=(0, 4))
