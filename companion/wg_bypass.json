@@ -1,0 +1,7 @@
+{
+  "name": "wg_bypass",
+  "description": "WireGuard Bypass Companion",
+  "path": "/path/to/companion/wg_bypass_companion.py",
+  "type": "stdio",
+  "allowed_extensions": ["wg-bypass@example.com"]
+}

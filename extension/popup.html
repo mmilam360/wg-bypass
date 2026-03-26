@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div id="main-view">
+    <div class="header">
+      <h1>WG Bypass</h1>
+      <button id="settings-btn" class="icon-btn" title="Settings">&#9881;</button>
+    </div>
+
+    <div class="current-site">
+      <span class="label">Current Site</span>
+      <span id="current-domain" class="domain-text">—</span>
+      <button id="bypass-btn" class="primary-btn" disabled>Bypass This Site</button>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="section-label">Bypassed Domains</div>
+    <div id="domain-list" class="domain-list">
+      <div class="empty-state">No domains bypassed yet.</div>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="actions">
+      <div class="action-row">
+        <button id="apply-btn" class="apply-btn">Apply Changes</button>
+      </div>
+      <div class="action-row">
+        <button id="import-btn" class="secondary-btn">Import</button>
+        <button id="export-btn" class="secondary-btn">Export</button>
+      </div>
+      <input type="file" id="import-file" accept=".json" style="display:none">
+    </div>
+
+    <div id="status" class="status"></div>
+  </div>
+
+  <div id="settings-view" class="hidden">
+    <div class="header">
+      <button id="back-btn" class="icon-btn" title="Back">&#8592;</button>
+      <h1>Settings</h1>
+    </div>
+
+    <div class="setting-group">
+      <label for="config-path">Config Path</label>
+      <input type="text" id="config-path" placeholder="/etc/wireguard/wg0.conf">
+    </div>
+
+    <div class="setting-group">
+      <label for="tunnel-name">Tunnel Name</label>
+      <input type="text" id="tunnel-name" placeholder="wg0">
+    </div>
+
+    <div class="setting-group">
+      <label for="refresh-interval">Refresh Interval (hours)</label>
+      <input type="number" id="refresh-interval" min="1" max="168" placeholder="6">
+    </div>
+
+    <button id="save-settings-btn" class="primary-btn">Save Settings</button>
+    <div id="settings-status" class="status"></div>
+  </div>
+
+  <script src="utils/domain-utils.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

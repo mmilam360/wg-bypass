@@ -1,0 +1,7 @@
+{
+  "wireguard_config": "/etc/wireguard/wg0.conf",
+  "tunnel_name": "wg0",
+  "cidr_mask": 24,
+  "dns_servers": ["1.1.1.1", "8.8.8.8"],
+  "refresh_interval_hours": 6
+}
