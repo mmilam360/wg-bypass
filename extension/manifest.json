@@ -27,10 +27,10 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "wg-bypass@mmilam360.com",
-      "strict_min_version": "109.0",
+      "strict_min_version": "140.0",
       "homepage_url": "https://github.com/mmilam360/wg-bypass",
       "data_collection_permissions": {
-        "required": [],
+        "required": ["none"],
         "optional": []
       }
     }
