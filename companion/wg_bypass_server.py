@@ -107,10 +107,27 @@ def restart_wireguard(tunnel_name, config_path, wg_exe=""):
         elif system == "windows":
             if not wg_exe or not Path(wg_exe).is_file():
                 wg_exe = r"C:\Program Files\WireGuard\wireguard.exe"
-            subprocess.run([wg_exe, "/uninstalltunnelservice", tunnel_name], capture_output=True, timeout=15)
-            result = subprocess.run([wg_exe, "/installtunnelservice", config_path], capture_output=True, text=True, timeout=15)
-            if result.returncode != 0:
-                raise RuntimeError(result.stderr)
+            if not Path(wg_exe).is_file():
+                raise RuntimeError(f"WireGuard not found at {wg_exe}")
+
+            # Write an elevated restart script and run it via ShellExecute runas
+            restart_script = Path(os.environ.get("TEMP", "C:\\Temp")) / "wg_restart.bat"
+            restart_script.write_text(
+                f'@echo off\n'
+                f'"{wg_exe}" /uninstalltunnelservice "{tunnel_name}"\n'
+                f'timeout /t 2 >nul\n'
+                f'"{wg_exe}" /installtunnelservice "{config_path}"\n'
+            )
+
+            import ctypes
+            ret = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", "cmd.exe",
+                f'/c "{restart_script}"',
+                None, 0  # SW_HIDE
+            )
+            if ret <= 32:
+                raise RuntimeError(f"ShellExecute failed with code {ret}")
+
     except Exception as e:
         raise RuntimeError(f"Restart failed: {e}")
 
