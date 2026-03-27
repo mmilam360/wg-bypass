@@ -579,9 +579,10 @@ class WizardApp:
                             self.config_path.set(str(f))
                             break
 
-        # If we already have a valid plain config, auto-advance
-        if self.exported_conf.get() and validate_wireguard_conf(self.exported_conf.get()):
-            self.config_path.set(self.exported_conf.get())
+        # If we already have a valid plain (non-dpapi) config, auto-advance
+        ec = self.exported_conf.get()
+        if ec and not is_dpapi_config(ec) and validate_wireguard_conf(ec):
+            self.config_path.set(ec)
             self.root.after(100, self.go_next)
             return
 
