@@ -353,12 +353,19 @@ def restart_wireguard(tunnel_name, config_path):
                 raise RuntimeError(f"wg-quick up failed: {result.stderr}")
 
         elif system == "windows":
+            # Find wireguard.exe
+            wg_exe = config.get("wireguard_exe", "") if "config" in dir() else ""
+            if not wg_exe or not Path(wg_exe).is_file():
+                wg_exe = r"C:\Program Files\WireGuard\wireguard.exe"
+            if not Path(wg_exe).is_file():
+                import shutil
+                wg_exe = shutil.which("wireguard") or wg_exe
             subprocess.run(
-                ["wireguard.exe", "/uninstalltunnelservice", tunnel_name],
+                [wg_exe, "/uninstalltunnelservice", tunnel_name],
                 capture_output=True, timeout=15
             )
             result = subprocess.run(
-                ["wireguard.exe", "/installtunnelservice", config_path],
+                [wg_exe, "/installtunnelservice", config_path],
                 capture_output=True, text=True, timeout=15
             )
             if result.returncode != 0:
@@ -433,22 +440,23 @@ def process_request(request, config):
         logger.error("Failed to update config: %s", e)
         return {"success": False, "error": f"Failed to update config: {e}"}
 
+    restart_warning = None
     try:
         restart_wireguard(tunnel_name, config_path)
     except Exception as e:
-        logger.error("Failed to restart tunnel: %s", e)
-        return {
-            "success": False,
-            "error": f"Config updated but tunnel restart failed: {e}",
-        }
+        logger.warning("Tunnel restart failed (non-fatal): %s", e)
+        restart_warning = str(e)
 
-    return {
+    result = {
         "success": True,
         "message": f"Bypassed {len(domains)} domains ({len(excluded_cidrs)} CIDR blocks excluded).",
         "resolution": resolution_results,
         "excluded_cidrs": [str(c) for c in excluded_cidrs],
         "allowed_ips_count": len(new_allowed_ips),
     }
+    if restart_warning:
+        result["warning"] = f"Config updated but tunnel restart failed: {restart_warning}. Reconnect WireGuard manually."
+    return result
 
 
 def run_native_messaging():
