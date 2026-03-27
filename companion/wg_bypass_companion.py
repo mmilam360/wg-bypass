@@ -461,6 +461,10 @@ def process_request(request, config):
 
 def run_native_messaging():
     """Run in Native Messaging mode (called by Firefox)."""
+    # Redirect stderr to log file so nothing leaks to stdout/stderr
+    import io
+    sys.stderr = open(str(LOG_FILE), "a", buffering=1)
+
     logger.info("Starting native messaging mode")
     config = load_config()
 
