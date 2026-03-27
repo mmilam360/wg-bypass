@@ -16,46 +16,37 @@ WG Bypass Manager lets you click a button in Firefox to exclude specific domains
 
 Traffic to bypassed sites goes through your regular ISP connection while everything else stays protected by the VPN.
 
-## Quick Start
+## Installation
 
-### Windows — GUI Wizard
+### Step 1: Run the companion installer
+Double-click `installer-windows.vbs`
+Complete the wizard (takes ~30 seconds)
 
-Double-click `installer-windows.vbs` to launch the setup wizard (no terminal window).
+### Step 2: Load the Firefox extension
+1. Open Firefox → go to `about:debugging#/runtime/this-firefox`
+2. Click "Load Temporary Add-on..."
+3. Select `extension/manifest.json`
 
-Or from a terminal:
-```
-python installer-windows.py
-```
+### Step 3: Done
+Click the WG Bypass icon on any site that blocks your VPN.
 
-The wizard will:
-- Auto-detect your WireGuard installation
-- Let you select a tunnel from a dropdown
-- Install dependencies, register with Firefox, and create a scheduled refresh task
-- No manual config editing needed
+---
+**If the extension says "Companion not installed":**
+Run `fix-companion.bat` as Administrator, then restart Firefox.
 
-<!-- Screenshot: wizard welcome screen -->
-<!-- Screenshot: tunnel selection -->
+---
 
-### Linux — Terminal Installer
+### Linux
 
 ```bash
 chmod +x installer-linux.sh && ./installer-linux.sh
 ```
-
-Uses whiptail for a guided TUI experience with auto-detection.
 
 ### macOS
 
 ```bash
 cd companion && chmod +x install-macos.sh && ./install-macos.sh
 ```
-
-### Load the Extension in Firefox
-
-1. Open Firefox and navigate to `about:debugging#/runtime/this-firefox`
-2. Click "Load Temporary Add-on..."
-3. Select `extension/manifest.json`
-4. The WG Bypass icon appears in your toolbar
 
 ### Use It
 
@@ -64,8 +55,6 @@ cd companion && chmod +x install-macos.sh && ./install-macos.sh
 3. Click **Bypass This Site**
 4. Click **Apply Changes**
 5. The companion script updates your WireGuard config and restarts the tunnel
-
-<!-- Screenshot: extension popup with bypassed domains -->
 
 ## How It Works
 

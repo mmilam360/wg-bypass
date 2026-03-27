@@ -65,6 +65,21 @@ FONT_SMALL = (FONT_FAMILY, 10)
 FONT_MONO = ("Consolas", 10)
 
 
+# --- Python exe helper ---
+
+def _get_python_exe():
+    """Get python.exe path — never pythonw.exe (native messaging needs stdout)."""
+    exe = Path(sys.executable)
+    if exe.name.lower() in ("pythonw.exe", "pythonw3.exe"):
+        python = exe.parent / "python.exe"
+        if python.is_file():
+            return str(python)
+    if exe.is_file():
+        return str(exe)
+    found = shutil.which("python")
+    return found or "python"
+
+
 # --- Detection Helpers ---
 
 def find_wireguard_exe():
@@ -879,7 +894,7 @@ class WizardApp:
         # Create the bat wrapper with quoted paths
         bat_path = COMPANION_DIR / "wg_bypass_run.bat"
         # Always use python.exe (not pythonw.exe) for native messaging — needs stdout
-        python_exe = sys.executable.replace("pythonw.exe", "python.exe").replace("pythonw3.exe", "python3.exe")
+        python_exe = _get_python_exe()
         with open(bat_path, "w") as f:
             f.write("@echo off\n")
             f.write(f'"{python_exe}" "{COMPANION_SCRIPT}" %*\n')
