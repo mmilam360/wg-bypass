@@ -878,7 +878,8 @@ class WizardApp:
         """Register native messaging host - multiple methods for reliability."""
         # Create the bat wrapper with quoted paths
         bat_path = COMPANION_DIR / "wg_bypass_run.bat"
-        python_exe = sys.executable
+        # Always use python.exe (not pythonw.exe) for native messaging — needs stdout
+        python_exe = sys.executable.replace("pythonw.exe", "python.exe").replace("pythonw3.exe", "python3.exe")
         with open(bat_path, "w") as f:
             f.write("@echo off\n")
             f.write(f'"{python_exe}" "{COMPANION_SCRIPT}" %*\n')
