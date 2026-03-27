@@ -1,18 +1,15 @@
 {
   "manifest_version": 3,
   "name": "WireGuard Bypass Manager",
-  "version": "1.0.0",
+  "version": "3.0.0",
   "description": "Bypass your WireGuard VPN for specific websites that block datacenter IPs.",
   "permissions": [
     "activeTab",
-    "storage",
-    "nativeMessaging"
+    "storage"
   ],
-  "background": {
-    "scripts": [
-      "background.js"
-    ]
-  },
+  "host_permissions": [
+    "http://localhost:8765/*"
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_icon": {

@@ -1,6 +1,6 @@
 # WireGuard Bypass Manager
 
-A Firefox browser extension + local companion script that lets you bypass your self-hosted WireGuard VPN for specific websites that block datacenter IPs.
+A Firefox browser extension + local companion server that lets you bypass your self-hosted WireGuard VPN for specific websites that block datacenter IPs.
 
 ## The Problem
 
@@ -18,34 +18,28 @@ Traffic to bypassed sites goes through your regular ISP connection while everyth
 
 ## Installation
 
-### Step 1: Run the companion installer
-Double-click `installer-windows.vbs`
-Complete the wizard (takes ~30 seconds)
+### Step 1: Run the installer
+Double-click `install-windows.bat` (run as Administrator)
+This starts the companion server and sets it to auto-start on login.
 
 ### Step 2: Load the Firefox extension
-1. Open Firefox → go to `about:debugging#/runtime/this-firefox`
+1. Open Firefox → `about:debugging#/runtime/this-firefox`
 2. Click "Load Temporary Add-on..."
 3. Select `extension/manifest.json`
 
-### Step 3: Done
-Click the WG Bypass icon on any site that blocks your VPN.
+### Step 3: Done!
+Click the WG Bypass icon on any blocked site → "Bypass This Site" → "Apply Changes"
 
----
-**If the extension says "Companion not installed":**
-Run `fix-companion.bat` as Administrator, then restart Firefox.
+**To verify the companion is running:** Open http://localhost:8765/status in your browser.
+If you see JSON, it's working.
 
----
+**If the extension shows "Companion not running":**
+Double-click `start-companion.bat` to start it manually.
 
-### Linux
-
-```bash
-chmod +x installer-linux.sh && ./installer-linux.sh
-```
-
-### macOS
+### Linux / macOS
 
 ```bash
-cd companion && chmod +x install-macos.sh && ./install-macos.sh
+cd companion && python3 wg_bypass_server.py &
 ```
 
 ### Use It
@@ -54,46 +48,27 @@ cd companion && chmod +x install-macos.sh && ./install-macos.sh
 2. Click the WG Bypass icon in the toolbar
 3. Click **Bypass This Site**
 4. Click **Apply Changes**
-5. The companion script updates your WireGuard config and restarts the tunnel
+5. The companion server updates your WireGuard config and restarts the tunnel
 
 ## How It Works
 
 1. **Extension popup** shows the current site and lets you add/remove it from the bypass list
-2. **Background script** communicates with the companion via Firefox Native Messaging
-3. **Companion script** (Python) resolves domains to IPs, computes new `AllowedIPs`, updates the WireGuard config, and restarts the tunnel
-4. **Scheduled task** re-resolves IPs every 6 hours to handle DNS changes
+2. **Popup** communicates with the companion via HTTP (`localhost:8765`)
+3. **Companion server** (Python) resolves domains to IPs, computes new `AllowedIPs`, updates the WireGuard config, and restarts the tunnel
 
 See [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) for technical details.
 
-## Companion CLI
-
-The companion script supports several modes:
-
-```bash
-# Interactive setup — auto-detects WireGuard and writes config.json
-python companion/wg_bypass_companion.py --setup
-
-# Test mode — validates DNS, CIDR computation, config paths
-python companion/wg_bypass_companion.py --test
-
-# Refresh — re-resolves saved domains and updates WireGuard (used by cron/scheduler)
-python companion/wg_bypass_companion.py --refresh
-
-# Detection only — outputs JSON with found WireGuard info
-python companion/wg_bypass_companion.py --detect
-```
-
 ## Configuration
 
-The installer writes `companion/config.json` automatically. You can also edit it manually:
+The companion reads `companion/config.json`. Edit it manually or use the extension's Settings panel:
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `wireguard_config` | `/etc/wireguard/wg0.conf` | Path to your WireGuard config file |
+| `wireguard_config` | `""` | Path to your WireGuard config file |
 | `tunnel_name` | `wg0` | WireGuard tunnel/interface name |
 | `cidr_mask` | `24` | CIDR block size for exclusions (24 = /24) |
 | `dns_servers` | `["1.1.1.1", "8.8.8.8"]` | DNS servers for domain resolution |
-| `refresh_interval_hours` | `6` | How often to re-resolve IPs (via cron/scheduler) |
+| `refresh_interval_hours` | `6` | How often to re-resolve IPs |
 
 ## Requirements
 
@@ -101,25 +76,21 @@ The installer writes `companion/config.json` automatically. You can also edit it
 - Python 3.8+
 - WireGuard installed and configured
 - Admin/root privileges (for WireGuard config changes)
-- `dnspython` Python package (installed automatically by the wizard)
 
 ## Project Structure
 
 ```
 wg-bypass/
-├── installer-windows.py          # GUI setup wizard (tkinter)
-├── installer-linux.sh            # TUI setup wizard (whiptail)
+├── install-windows.bat              # Windows installer (Task Scheduler)
+├── start-companion.bat              # Manual server start
 ├── extension/
 │   ├── manifest.json
 │   ├── popup.html / popup.css / popup.js
-│   ├── background.js
 │   ├── utils/domain-utils.js
 │   └── icons/
 ├── companion/
-│   ├── wg_bypass_companion.py    # Companion script
-│   ├── config.json
-│   ├── requirements.txt
-│   └── install-*.sh / .bat       # Legacy platform installers
+│   ├── wg_bypass_server.py          # HTTP server (localhost:8765)
+│   └── config.json
 └── docs/
 ```
 
@@ -129,20 +100,13 @@ wg-bypass/
 No. Only traffic to the specific bypassed domains goes outside the tunnel. All other traffic remains routed through WireGuard.
 
 **Q: What if a site's IP changes?**
-The installer sets up a scheduled task (Windows) or cron job (Linux/macOS) to re-resolve IPs every 6 hours. You can also click "Apply Changes" manually.
+Click "Apply Changes" to re-resolve IPs.
 
 **Q: Can I use this with multiple WireGuard tunnels?**
 Set the tunnel name in the extension's Settings panel or edit `config.json`.
 
 **Q: Is this safe?**
-The extension only communicates with the local companion script via Native Messaging. No data is sent to external servers. The companion modifies your local WireGuard config only.
-
-**Q: The companion can't connect — what do I check?**
-Run `python companion/wg_bypass_companion.py --test` to verify the setup. Check that the native messaging manifest is in the correct location for your OS.
-
-## Contributing
-
-See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
+The companion server only listens on `127.0.0.1` (localhost). No data is sent to external servers. The extension communicates only with the local server.
 
 ## License
 

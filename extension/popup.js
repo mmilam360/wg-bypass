@@ -1,7 +1,9 @@
-/* WG Bypass v2 — Popup Script */
+/* WG Bypass v3 — Popup Script (HTTP Server) */
 
 (function () {
   "use strict";
+
+  const API = "http://localhost:8765";
 
   const $ = (sel) => document.querySelector(sel);
   const domainListEl = $("#domain-list");
@@ -27,10 +29,26 @@
   let currentDomain = null;
   let bypassedDomains = [];
 
+  // --- HTTP API ---
+
+  async function apiGet(path) {
+    const res = await fetch(`${API}${path}`, { signal: AbortSignal.timeout(3000) });
+    return res.json();
+  }
+
+  async function apiPost(path, data) {
+    const res = await fetch(`${API}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+      signal: AbortSignal.timeout(15000),
+    });
+    return res.json();
+  }
+
   // --- Init ---
 
   async function init() {
-    // Hide settings fields by default
     settingsView.classList.remove("open");
 
     await loadDomains();
@@ -44,54 +62,50 @@
 
   // --- Companion Status ---
 
-  function checkCompanionStatus() {
-    // Try a ping to the companion
-    browser.runtime.sendMessage({ action: "ping" }).then((response) => {
-      if (response && response.pong) {
+  async function checkCompanionStatus() {
+    try {
+      const data = await apiGet("/status");
+      if (data.running === true) {
         statusDot.classList.remove("disconnected");
         statusDot.classList.add("connected");
         statusDot.title = "Companion connected";
       }
-    }).catch(() => {
+    } catch {
       // Stay disconnected
-    });
+    }
   }
 
   // --- Auto Config ---
 
   async function fetchAutoConfig() {
     try {
-      const response = await browser.runtime.sendMessage({ action: "get_config" });
-      if (response && response.success) {
-        // Show tunnel name in UI
-        const tunnel = response.tunnel_name || "Unknown";
-        tunnelNameDisplay.textContent = "Tunnel: " + tunnel;
+      const config = await apiGet("/config");
+      if (config && config.tunnel_name) {
+        tunnelNameDisplay.textContent = "Tunnel: " + config.tunnel_name;
         tunnelStatusEl.classList.add("active");
 
-        // Auto-populate settings fields with config values
-        if (response.wireguard_config) {
-          $("#config-path").value = response.wireguard_config;
+        if (config.wireguard_config) {
+          $("#config-path").value = config.wireguard_config;
         }
-        if (response.tunnel_name) {
-          $("#tunnel-name").value = response.tunnel_name;
+        if (config.tunnel_name) {
+          $("#tunnel-name").value = config.tunnel_name;
         }
-        if (response.refresh_interval_hours) {
-          $("#refresh-interval").value = String(response.refresh_interval_hours);
+        if (config.refresh_interval_hours) {
+          $("#refresh-interval").value = String(config.refresh_interval_hours);
         }
 
-        // Save to local storage so settings persist
         const settings = {
-          configPath: response.wireguard_config || "",
-          tunnelName: response.tunnel_name || "",
-          refreshInterval: response.refresh_interval_hours || 6,
+          configPath: config.wireguard_config || "",
+          tunnelName: config.tunnel_name || "",
+          refreshInterval: config.refresh_interval_hours || 6,
         };
         await browser.storage.local.set({ settings });
       } else {
-        tunnelNameDisplay.textContent = "Companion not installed";
+        tunnelNameDisplay.textContent = "Companion not configured";
         tunnelStatusEl.classList.add("error");
       }
     } catch (e) {
-      tunnelNameDisplay.textContent = "Companion not installed";
+      tunnelNameDisplay.textContent = "Companion not running";
       tunnelStatusEl.classList.add("error");
     }
   }
@@ -226,13 +240,14 @@
     applyBtn.disabled = true;
 
     try {
-      const response = await browser.runtime.sendMessage({
-        action: "applyBypass",
-        domains: bypassedDomains,
-      });
+      const response = await apiPost("/bypass", { domains: bypassedDomains });
 
       if (response && response.success) {
-        showStatus("Changes applied successfully!", "success");
+        let msg = response.message || "Changes applied successfully!";
+        if (response.warning) {
+          msg += " Warning: " + response.warning;
+        }
+        showStatus(msg, response.warning ? "info" : "success");
         statusDot.classList.remove("disconnected");
         statusDot.classList.add("connected");
       } else {
@@ -240,7 +255,7 @@
         showStatus("Error: " + msg, "error");
       }
     } catch (e) {
-      showStatus("Companion not found. Is it installed?", "error");
+      showStatus("Companion not running. Start it with start-companion.bat", "error");
       statusDot.classList.remove("connected");
       statusDot.classList.add("disconnected");
     } finally {
@@ -334,7 +349,18 @@
     };
 
     await browser.storage.local.set({ settings });
-    showSettingsStatus("Settings saved.", "success");
+
+    // Also save to companion server
+    try {
+      await apiPost("/config", {
+        wireguard_config: settings.configPath,
+        tunnel_name: settings.tunnelName,
+        refresh_interval_hours: settings.refreshInterval,
+      });
+      showSettingsStatus("Settings saved.", "success");
+    } catch (e) {
+      showSettingsStatus("Saved locally. Companion not running.", "info");
+    }
   });
 
   // --- Status / Toast ---
