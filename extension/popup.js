@@ -250,6 +250,11 @@
         showStatus(msg, response.warning ? "info" : "success");
         statusDot.classList.remove("disconnected");
         statusDot.classList.add("connected");
+        // Reload the current tab after a short delay so WireGuard has time to restart
+        setTimeout(async () => {
+          const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+          if (tab) browser.tabs.reload(tab.id);
+        }, 3000);
       } else {
         const msg = (response && response.error) || "Unknown error";
         showStatus("Error: " + msg, "error");

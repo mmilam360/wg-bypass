@@ -5,7 +5,8 @@
   "description": "Bypass your WireGuard VPN for specific websites that block datacenter IPs.",
   "permissions": [
     "activeTab",
-    "storage"
+    "storage",
+    "tabs"
   ],
   "host_permissions": [
     "http://localhost:8765/*"
