@@ -954,7 +954,24 @@ class WizardApp:
     def _finish_install(self, success):
         def _update():
             if success:
-                self.install_status.configure(text="Installation complete.", fg=SUCCESS)
+                # Verify what actually got written
+                appdata = Path(os.environ.get("APPDATA", ""))
+                firefox_manifest = appdata / "Mozilla" / "NativeMessagingHosts" / "wg_bypass.json"
+                bat_file = COMPANION_DIR / "wg_bypass_run.bat"
+
+                lines = ["Installation complete!\n"]
+                if firefox_manifest.is_file():
+                    lines.append(f"✓ Native host: {firefox_manifest}")
+                else:
+                    lines.append(f"✗ Native host NOT found at:\n  {firefox_manifest}")
+                if bat_file.is_file():
+                    lines.append(f"✓ Companion wrapper: {bat_file}")
+                else:
+                    lines.append(f"✗ Wrapper NOT found: {bat_file}")
+                if CONFIG_FILE.is_file():
+                    lines.append(f"✓ Config: {CONFIG_FILE}")
+
+                self.install_status.configure(text="\n".join(lines), fg=SUCCESS)
                 self.btn_next.configure(state="normal", text="Next", command=self.go_next)
             else:
                 self.install_status.configure(text="Installation failed. Check errors above.", fg=ERROR)
