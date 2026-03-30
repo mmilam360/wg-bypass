@@ -21,8 +21,8 @@ set SERVER=%SCRIPT_DIR%companion\wg_bypass_server.py
 :: Delete existing task
 schtasks /Delete /TN "WGBypassCompanion" /F >nul 2>&1
 
-:: Create task to run on login
-schtasks /Create /TN "WGBypassCompanion" /TR "\"%PYTHON%\" \"%SERVER%\"" /SC ONLOGON /F /RL HIGHEST
+:: Create task to run on login with highest privileges (eliminates UAC on apply)
+schtasks /Create /TN "WGBypassCompanion" /TR "\"%PYTHON%\" \"%SERVER%\"" /SC ONLOGON /F /RL HIGHEST /RU SYSTEM
 if %ERRORLEVEL% neq 0 (
     echo WARNING: Could not create scheduled task. Run as Administrator for auto-start.
     echo You can still start manually with start-companion.bat

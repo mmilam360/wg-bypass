@@ -57,7 +57,7 @@
     updateBypassButton();
     await loadSettings();
     checkCompanionStatus();
-    await fetchAutoConfig();
+    await fetchAutoConfigIfNeeded();
   }
 
   // --- Companion Status ---
@@ -76,6 +76,29 @@
   }
 
   // --- Auto Config ---
+
+  // Only pull from companion if user hasn't saved settings yet
+  async function fetchAutoConfigIfNeeded() {
+    const result = await browser.storage.local.get("settings");
+    const saved = result.settings || {};
+    if (saved.configPath && saved.tunnelName) {
+      // User already has saved settings — just update the status display
+      try {
+        const config = await apiGet("/config");
+        if (config && config.tunnel_name) {
+          tunnelNameDisplay.textContent = "Tunnel: " + config.tunnel_name;
+          tunnelStatusEl.classList.remove("error");
+          tunnelStatusEl.classList.add("active");
+        }
+      } catch (e) {
+        tunnelNameDisplay.textContent = "Companion not running";
+        tunnelStatusEl.classList.add("error");
+      }
+      return;
+    }
+    // No saved settings yet — pull from companion to pre-fill
+    await fetchAutoConfig();
+  }
 
   async function fetchAutoConfig() {
     try {
